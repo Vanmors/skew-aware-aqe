@@ -1,0 +1,52 @@
+x-spark-image: &spark-image apache/spark:4.1.3-scala2.13-java17-ubuntu
+
+services:
+  spark-master:
+    image: *spark-image
+    container_name: spark-master
+    command: >
+      /opt/spark/bin/spark-class org.apache.spark.deploy.master.Master
+    ports:
+      - "8089:8080"
+      - "7077:7077"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks:
+      - spark-network
+
+  spark-worker:
+    image: *spark-image
+    container_name: spark-worker
+    command: >
+      /opt/spark/bin/spark-class org.apache.spark.deploy.worker.Worker spark://spark-master:7077
+    environment:
+      - SPARK_WORKER_CORES=6
+      - SPARK_WORKER_MEMORY=6g
+    depends_on:
+      - spark-master
+    ports:
+      - "8090:8081"
+    # Executors connect back to the driver running in the IDE on the host
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks:
+      - spark-network
+
+  spark-history:
+    image: *spark-image
+    container_name: spark-history
+    command: >
+      /opt/spark/bin/spark-class org.apache.spark.deploy.history.HistoryServer
+    environment:
+      - SPARK_HISTORY_OPTS=-Dspark.history.fs.logDirectory=file:/opt/spark/spark-events
+    ports:
+      - "18080:18080"
+    # Same directory the driver writes event logs to (spark.eventLog.dir)
+    volumes:
+      - ./spark-events:/opt/spark/spark-events
+    networks:
+      - spark-network
+
+networks:
+  spark-network:
+    driver: bridge

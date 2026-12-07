@@ -1,0 +1,23 @@
+target/
+spark-events/
+profiling/out/
+*.log
+.idea/
+*.iml
+.DS_Store
+.claude/settings.local.json
+
+# workflow files of task-workflow
+.claude/tasks/
+
+# local notes and session context (kept on disk, referenced from CLAUDE.md)
+HANDOFF-*.md
+docs/HANDOFF-*.md
+docs/meeting-prep.md
+docs/PLAN.md
+docs/work-plan.md
+docs/session-artifacts/
+docs/aqe-extension-plan.pdf
+
+# benchmark output (SkewJoinBenchmark)
+bench-results/
