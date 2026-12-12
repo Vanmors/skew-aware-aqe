@@ -11,7 +11,10 @@ import scala.Option;
 import scala.collection.immutable.Seq;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.function.IntFunction;
 
 /**
  * Спецификации партиций для чтения обеих сторон join ({@code AQEShuffleReadExec}).
@@ -28,20 +31,15 @@ record SkewedPartitionSpecs(List<ShufflePartitionSpec> left, List<ShufflePartiti
     static SkewedPartitionSpecs build(final SkewJoinCandidate join, final SplitPolicy policy, final SkewJoinConf conf) {
         final long[] l = join.leftSizes();
         final long[] r = join.rightSizes();
-        final List<ShufflePartitionSpec> leftSpecs = new ArrayList<>();
-        final List<ShufflePartitionSpec> rightSpecs = new ArrayList<>();
-        int splitPartitions = 0;
+        final Map<Integer, List<ShufflePartitionSpec>> leftPieces = new HashMap<>();
+        final Map<Integer, List<ShufflePartitionSpec>> rightPieces = new HashMap<>();
 
         for (int i = 0; i < join.numPartitions(); i++) {
             final SplitDecision decision = policy.decide(i);
-            List<ShufflePartitionSpec> leftParts = List.of(whole(i, l[i]));
-            List<ShufflePartitionSpec> rightParts = List.of(whole(i, r[i]));
-
             if (decision.leftTarget() > 0) {
                 final List<ShufflePartitionSpec> pieces = split(join.left(), i, decision.leftTarget());
                 if (pieces != null) {
-                    leftParts = pieces;
-                    splitPartitions++;
+                    leftPieces.put(i, pieces);
                     conf.log("  партиция %d слева: %s → %d кусков (цель %s), справа %s",
                             i, Sizes.format(l[i]), pieces.size(), Sizes.format(decision.leftTarget()), Sizes.format(r[i]));
                 }
@@ -49,12 +47,30 @@ record SkewedPartitionSpecs(List<ShufflePartitionSpec> left, List<ShufflePartiti
             if (decision.rightTarget() > 0) {
                 final List<ShufflePartitionSpec> pieces = split(join.right(), i, decision.rightTarget());
                 if (pieces != null) {
-                    rightParts = pieces;
-                    splitPartitions++;
+                    rightPieces.put(i, pieces);
                     conf.log("  партиция %d справа: %s → %d кусков (цель %s), слева %s",
                             i, Sizes.format(r[i]), pieces.size(), Sizes.format(decision.rightTarget()), Sizes.format(l[i]));
                 }
             }
+        }
+        final JoinReadSpecs specs = expand(join, leftPieces::get, rightPieces::get);
+        return new SkewedPartitionSpecs(specs.left(), specs.right(), leftPieces.size() + rightPieces.size());
+    }
+
+    /**
+     * Спецификации по готовым кускам, без журнала.
+     *
+     * @param leftPieces  куски партиции слева или {@code null} - партиция целиком
+     * @param rightPieces то же справа
+     */
+    static JoinReadSpecs expand(final SkewJoinCandidate join,
+                                final IntFunction<List<ShufflePartitionSpec>> leftPieces,
+                                final IntFunction<List<ShufflePartitionSpec>> rightPieces) {
+        final List<ShufflePartitionSpec> leftSpecs = new ArrayList<>();
+        final List<ShufflePartitionSpec> rightSpecs = new ArrayList<>();
+        for (int i = 0; i < join.numPartitions(); i++) {
+            final List<ShufflePartitionSpec> leftParts = orWhole(leftPieces.apply(i), i, join.leftSizes()[i]);
+            final List<ShufflePartitionSpec> rightParts = orWhole(rightPieces.apply(i), i, join.rightSizes()[i]);
             for (final ShufflePartitionSpec leftPart : leftParts) {
                 for (final ShufflePartitionSpec rightPart : rightParts) {
                     leftSpecs.add(leftPart);
@@ -62,11 +78,16 @@ record SkewedPartitionSpecs(List<ShufflePartitionSpec> left, List<ShufflePartiti
                 }
             }
         }
-        return new SkewedPartitionSpecs(leftSpecs, rightSpecs, splitPartitions);
+        return new JoinReadSpecs(leftSpecs, rightSpecs);
+    }
+
+    private static List<ShufflePartitionSpec> orWhole(final List<ShufflePartitionSpec> pieces, final int partition,
+                                                      final long size) {
+        return pieces != null ? pieces : List.of(whole(partition, size));
     }
 
     /** Партиция целиком: {@code CoalescedPartitionSpec(i, i + 1, size)}. */
-    private static ShufflePartitionSpec whole(final int partition, final long size) {
+    static ShufflePartitionSpec whole(final int partition, final long size) {
         return CoalescedPartitionSpec$.MODULE$.apply(partition, partition + 1, size);
     }
 
@@ -75,7 +96,7 @@ record SkewedPartitionSpecs(List<ShufflePartitionSpec> left, List<ShufflePartiti
      * ({@code ShufflePartitionsUtil.createSkewPartitionSpecs}); {@code null}, если разрезать не вышло
      * (например, все данные партиции пришли из одной map-задачи).
      */
-    private static List<ShufflePartitionSpec> split(final ShuffleQueryStageExec stage, final int partition,
+    static List<ShufflePartitionSpec> split(final ShuffleQueryStageExec stage, final int partition,
                                                     final long targetSize) {
         final Option<Seq<PartialReducerPartitionSpec>> specs = ShufflePartitionsUtil$.MODULE$.createSkewPartitionSpecs(
                 stage.mapStats().get().shuffleId(), partition, targetSize,

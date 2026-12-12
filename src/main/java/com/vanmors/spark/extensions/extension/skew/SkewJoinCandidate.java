@@ -30,13 +30,24 @@ record SkewJoinCandidate(SortMergeJoinExec join,
      * @return кандидат или {@code null}, если узел не подходит
      */
     static SkewJoinCandidate of(final SparkPlan node) {
-        if (!(node instanceof SortMergeJoinExec smj
-                && !smj.isSkewJoin()
-                && smj.left() instanceof SortExec ls && ls.child() instanceof ShuffleQueryStageExec left
-                && smj.right() instanceof SortExec rs && rs.child() instanceof ShuffleQueryStageExec right
-                && ready(left) && ready(right))) {
-            return null;
-        }
+        final SortMergeJoinExec smj = overReadyStages(node);
+        return smj == null ? null : forStages(smj, stage(smj.left()), stage(smj.right()));
+    }
+
+    /** Join над готовыми стадиями, у которого тип join не позволяет резать ни одну сторону. */
+    static boolean unsplittableType(final SparkPlan node) {
+        final SortMergeJoinExec smj = overReadyStages(node);
+        return smj != null && !canSplitLeft(smj.joinType()) && !canSplitRight(smj.joinType());
+    }
+
+    /**
+     * Кандидат по join и его стадиям без проверки шаблона и {@code isSkewJoin} (для тестов: в итоговом плане
+     * между join и стадией уже стоит {@code AQEShuffleReadExec}).
+     *
+     * @return кандидат или {@code null}, если тип join не позволяет резать или число партиций сторон разное
+     */
+    static SkewJoinCandidate forStages(final SortMergeJoinExec smj,
+                                       final ShuffleQueryStageExec left, final ShuffleQueryStageExec right) {
         final boolean splitLeft = canSplitLeft(smj.joinType());
         final boolean splitRight = canSplitRight(smj.joinType());
         final long[] leftSizes = left.mapStats().get().bytesByPartitionId();
@@ -44,7 +55,28 @@ record SkewJoinCandidate(SortMergeJoinExec join,
         if ((!splitLeft && !splitRight) || leftSizes.length != rightSizes.length) {
             return null;
         }
-        return new SkewJoinCandidate(smj, ls, left, leftSizes, rs, right, rightSizes, splitLeft, splitRight);
+        return new SkewJoinCandidate(smj, sort(smj.left()), left, leftSizes, sort(smj.right()), right, rightSizes,
+                splitLeft, splitRight);
+    }
+
+    /** {@code SortMergeJoin(Sort(ShuffleQueryStage), Sort(ShuffleQueryStage))} без {@code isSkewJoin}, стадии готовы. */
+    private static SortMergeJoinExec overReadyStages(final SparkPlan node) {
+        if (node instanceof SortMergeJoinExec smj
+                && !smj.isSkewJoin()
+                && smj.left() instanceof SortExec ls && ls.child() instanceof ShuffleQueryStageExec left
+                && smj.right() instanceof SortExec rs && rs.child() instanceof ShuffleQueryStageExec right
+                && ready(left) && ready(right)) {
+            return smj;
+        }
+        return null;
+    }
+
+    private static ShuffleQueryStageExec stage(final SparkPlan sort) {
+        return (ShuffleQueryStageExec) ((SortExec) sort).child();
+    }
+
+    private static SortExec sort(final SparkPlan child) {
+        return child instanceof SortExec sort ? sort : null;
     }
 
     int numPartitions() {

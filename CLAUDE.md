@@ -42,10 +42,21 @@ Running `Main` / `ProfilingJob` outside surefire requires the `--add-opens` JVM 
   `CostSplitPolicy` (strategy 1, uses `CostModel`: k = argmin max((W + (k-1)R)/C, S/k + R), k = 1 means no split) and
   `SparkSplitPolicy` (reproduces `OptimizeSkewedJoin`, check D = B), `SkewedPartitionSpecs` (Coalesced/PartialReducer
   specs, cartesian product of pieces), `SkewJoinConf` (`spark.vanmors.skewJoin.enabled|mode|cores|minPartitionSize|log|
-  hashJoin.enabled|hashBuildMaxSize`), `Sizes`. Joins already marked `isSkewJoin` are skipped.
+  hashJoin.enabled|hashBuildMaxSize|hashJoin.unionPosition|costModel`, plus the coalescing settings of Spark),
+  `Sizes`. Joins already marked `isSkewJoin` are skipped; a join whose type allows splitting neither side is logged.
+  Wave model (`costModel=waves`, default `bound`): `WaveSplitPolicy` takes the outliers of `CostSplitPolicy` and, greedily
+  per partition, picks among k <= min(map tasks, max(2C, bound k)) the smallest k within 1% of the best `WaveSchedule.makespan` (list scheduling on C cores in task
+  index order) of the tasks predicted by `CoalescePrediction` (the same `ShufflePartitionsUtil.coalescePartitions` call
+  and parameters as `CoalesceShufflePartitions`); only when `CoalescePrediction.singleGroup` (the join stage has
+  exactly the two stages of the join), otherwise `CostSplitPolicy`.
   Strategy 2: `HybridSkewJoin` (stage optimizer rule, off by default: `hashJoin.enabled=false`) takes a skew SMJ
   (from `RuntimeSkewJoin` or the built-in `OptimizeSkewedJoin`) on a single integral key (`hasSingleIntegralKey`)
-  after coalescing and returns `Union(SMJ(skew) over the other tasks, ShuffledHashJoin(skew) over the pieces)`;
+  after coalescing and returns `Union(SMJ(skew) over the other tasks, ShuffledHashJoin(skew) over the pieces)`.
+  `hashJoin.unionPosition`: `lifted` (default) repeats the chain of `Project`/`Filter`/partial `HashAggregate` over
+  the join (deterministic, no subqueries, no required ordering) in every branch and puts the union above it
+  (`UnionLift.find/build/replace`), only if that place is the stage root or under a node without codegen (else the
+  join stays in strategy 1, logged): a union under a fused consumer makes the join a codegen block root that copies
+  every output row (B2 x15 in N:M); `join` puts the union right over the join (control);
   `HashJoinPolicy` (counterpart of `CostSplitPolicy`) decides per `SplitPartition` whether its pieces go to the hash
   join (split side allowed by `canSplit*`, `shuffledHashJoinFactor`, `HashBuildEstimate` of the `LongToUnsafeRowMap`
   memory from the build stage runtime statistics against `hashBuildMaxSize`, 64MB); `HybridBranches` distributes the
@@ -64,8 +75,11 @@ Running `Main` / `ProfilingJob` outside surefire requires the `--add-opens` JVM 
   partitioning. `amount` is a long, so `expectedJoinAggregate` gives an exact reference without a join.
   `Main` and `SkewJoinBenchmark` use Zipf s=1.2 on 2M rows by default (top-1 key ~19%).
 - `com.vanmors.spark.extensions.bench`: `SkewJoinBenchmark` reruns the `Main` query under AQE configs A-E (default set)
-  and E2 (strategy 2), B2 (built-in split + hash), F (whole join as SHJ via `maxShuffledHashJoinLocalMapThreshold`) in one
-  session and writes per-run CSV plus a median summary; `TaskMetricsListener` collects task time, GC time, peak memory
+  and E2 (strategy 2), B2 (built-in split + hash), F (whole join as SHJ via `maxShuffledHashJoinLocalMapThreshold`),
+  B2J/E2J (union over the join), EW (wave model), F64 (F with the default advisory, large hash tables) in one
+  session and writes per-run CSV plus a median summary; a failed run is recorded (`failed`, error class) and the
+  benchmark goes on, medians use successful runs only; columns also include join stage spill, join output rows
+  (ns per row) and whether the plan has whole-stage codegen; `TaskMetricsListener` collects task time, GC time, peak memory
   (`peakExecutionMemory` and `peakOnHeapExecutionMemory`: only the latter sees the SHJ hash table), spill.
 - `com.vanmors.spark.profiling.ProfilingJob`: standalone local workload without the extensions, used by `profiling/profile.sh`.
 

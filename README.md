@@ -43,8 +43,8 @@ Every builder receives the `SparkSession`, so a rule can read its settings
 | Class                | Kind                     | Effect                                                                 |
 |----------------------|--------------------------|------------------------------------------------------------------------|
 | `PrintStatisticsAQE` | query stage prep (AQE)   | prints statistics of the query stages it finds in the plan, plan is unchanged |
-| `RuntimeSkewJoin`    | query stage prep (AQE)   | strategy 1: splits skewed partitions of a sort-merge join, the number of pieces comes from a cost model (`cost`) or the `OptimizeSkewedJoin` formulas (`spark`) |
-| `HybridSkewJoin`     | query stage optimizer (AQE) | strategy 2: after coalescing, moves the pieces of split partitions of a skew sort-merge join to a `ShuffledHashJoin` that builds the small whole side: `Union(SMJ, SHJ)` over the same query stages. Skipped when the union could break an ordering someone relies on: the join ordering reaches the stage root (through `Project`/`Filter`, e.g. before a shuffle on another key or as the final stage), a logical `Sort` above the join was removed as redundant (`sortWithinPartitions` before `mapPartitions`, planned-write sort; a top-N `TakeOrderedAndProjectExec` sorts by itself and is rewritten), or the stage writes files |
+| `RuntimeSkewJoin`    | query stage prep (AQE)   | strategy 1: splits skewed partitions of a sort-merge join, the number of pieces comes from a cost model (`cost`) or the `OptimizeSkewedJoin` formulas (`spark`). The cost model is a lower bound of the stage time (`bound`) or a list-scheduling simulation of the tasks that `CoalesceShufflePartitions` will produce, predicted with the same `ShufflePartitionsUtil.coalescePartitions` call (`waves`; only when the join is alone in its coalesce group) |
+| `HybridSkewJoin`     | query stage optimizer (AQE) | strategy 2: after coalescing, moves the pieces of split partitions of a skew sort-merge join to a `ShuffledHashJoin` that builds the small whole side: `Union(SMJ, SHJ)` over the same query stages. By default the union is lifted above the `Project`/`Filter`/partial `HashAggregate` chain over the join, which is repeated in every branch (deterministic expressions only), and the join is rewritten only if the union lands at the stage root or under a node without codegen; `unionPosition = join` puts it right over the join. Skipped when the union could break an ordering someone relies on: the join ordering reaches the stage root (through `Project`/`Filter`, e.g. before a shuffle on another key or as the final stage), a logical `Sort` above the join was removed as redundant (`sortWithinPartitions` before `mapPartitions`, planned-write sort; a top-N `TakeOrderedAndProjectExec` sorts by itself and is rewritten), or the stage writes files |
 
 Registration is in `SkewExtensions`, which `Main` passes as `spark.sql.extensions`.
 
@@ -59,6 +59,13 @@ Settings of the skew rules (runtime SQL conf, prefix `spark.vanmors.skewJoin.`):
 | `log`              | `true`              | print the decisions of both rules                                        |
 | `hashJoin.enabled` | `false`             | `HybridSkewJoin` on/off, independent of `enabled` (works on top of the built-in skew join too) |
 | `hashBuildMaxSize` | `64MB`              | limit for the estimated peak memory of one hash table (`HashBuildEstimate`), the table cannot spill |
+| `hashJoin.unionPosition` | `lifted`      | where `HybridSkewJoin` puts its union: `lifted` (above the repeated `Project`/`Filter`/partial `HashAggregate` chain, only at a safe place) or `join` (right over the join, the previous behaviour) |
+| `costModel`        | `bound`             | stage time model of strategy 1: `bound` (`max((W + (k-1)R)/C, S/k + R)`) or `waves` (list scheduling of the predicted tasks after coalescing, falls back to `bound` when the stage has several coalesce groups) |
+
+The `waves` model reads the coalescing settings of Spark the way `CoalesceShufflePartitions` does:
+`spark.sql.adaptive.coalescePartitions.enabled`, `minPartitionNum` (else `defaultParallelism` with
+`parallelismFirst`), `minPartitionSize` and `advisoryPartitionSizeInBytes`. `cores` (C) is a separate value.
+It evaluates k only up to `min(map tasks, max(2C, k of bound))` so the driver cost does not grow quadratically with the number of map tasks.
 
 `HybridSkewJoin` also reads the standard `spark.sql.shuffledHashJoinFactor` (default `3`, not a key of this project):
 pieces of a partition go to the hash join only if `factor * R <= smallest piece`, where R is the whole side to build,
@@ -162,6 +169,11 @@ This works the same way as a logical rule, but on `SparkPlan` nodes (`RangeExec`
   branch as a separate group, asserts consecutive reducer indices (`ShufflePartitionsUtil.scala:178`) and keys
   the new read specs by stage id, which both branches share. Build such a union in a `queryStageOptimizerRule`,
   after coalescing.
+- **A union under a fused consumer cuts whole-stage codegen.** `UnionExec` has no codegen, so a join under it
+  becomes the root of its codegen block, and every join output row is copied into the block's row buffer
+  (`needCopyResult`, `WholeStageCodegenExec.scala:802-811`) instead of flowing into the aggregate above. Put the
+  union at the stage root or under a node without codegen (e.g. `TakeOrderedAndProjectExec`), repeating the
+  deterministic per-partition nodes in between in every branch.
 - **Strategies are consulted before the built-in ones.** Return an empty list for nodes you don't handle,
   otherwise you replace Spark's planning for them.
 

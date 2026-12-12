@@ -4,6 +4,8 @@ import org.apache.spark.network.util.JavaUtils;
 import org.apache.spark.sql.SparkSession;
 import org.apache.spark.sql.internal.SQLConf;
 import org.apache.spark.sql.internal.SQLConf$;
+import org.apache.spark.util.Utils;
+import scala.Option;
 
 import java.util.Locale;
 
@@ -31,9 +33,24 @@ public final class SkewJoinConf {
     public static final String HASH_JOIN_ENABLED = PREFIX + "hashJoin.enabled";
     /** Предел оценки памяти хеш-таблицы одной задачи ({@link HashBuildEstimate#peak}). По умолчанию 64MB. */
     public static final String HASH_BUILD_MAX_SIZE = PREFIX + "hashBuildMaxSize";
+    /**
+     * Где стратегия 2 ставит {@code Union}: {@value #UNION_LIFTED} (по умолчанию) - над цепочкой
+     * {@code Project}/{@code Filter}/частичного {@code HashAggregate}, повторённой в каждой ветке ({@link UnionLift});
+     * {@value #UNION_JOIN} - прямо над join (прежнее поведение, контроль в эксперименте).
+     */
+    public static final String UNION_POSITION = PREFIX + "hashJoin.unionPosition";
+    /**
+     * Модель времени стратегии 1: {@value #COST_MODEL_BOUND} (по умолчанию) - нижняя граница {@link CostModel};
+     * {@value #COST_MODEL_WAVES} - списочное планирование задач после склейки ({@link WaveSplitPolicy}).
+     */
+    public static final String COST_MODEL = PREFIX + "costModel";
 
     public static final String MODE_COST = "cost";
     public static final String MODE_SPARK = "spark";
+    public static final String UNION_LIFTED = "lifted";
+    public static final String UNION_JOIN = "join";
+    public static final String COST_MODEL_BOUND = "bound";
+    public static final String COST_MODEL_WAVES = "waves";
 
     private final SQLConf conf;
     private final SparkSession session;
@@ -74,6 +91,14 @@ public final class SkewJoinConf {
         return JavaUtils.byteStringAsBytes(conf.getConfString(HASH_BUILD_MAX_SIZE, "64MB"));
     }
 
+    boolean liftUnion() {
+        return !UNION_JOIN.equals(conf.getConfString(UNION_POSITION, UNION_LIFTED));
+    }
+
+    boolean wavesModel() {
+        return COST_MODEL_WAVES.equals(conf.getConfString(COST_MODEL, COST_MODEL_BOUND));
+    }
+
     // ------------------------------------------------------------------ настройки Spark
 
     /** {@code spark.sql.adaptive.skewJoin.skewedPartitionFactor}, по умолчанию 5. */
@@ -98,6 +123,35 @@ public final class SkewJoinConf {
      */
     int hashJoinFactor() {
         return ((Number) conf.getConf(SQLConf$.MODULE$.SHUFFLE_HASH_JOIN_FACTOR())).intValue();
+    }
+
+    /** {@code spark.sql.adaptive.coalescePartitions.enabled}, по умолчанию true. */
+    boolean coalesceEnabled() {
+        return conf.coalesceShufflePartitionsEnabled();
+    }
+
+    /**
+     * {@code minNumPartitions} склейки, как {@code CoalesceShufflePartitions.scala:59-69}: {@code minPartitionNum},
+     * иначе {@code defaultParallelism} при {@code parallelismFirst}, иначе 1. Это не {@link #cores()}: C модели и
+     * цель склейки - разные величины.
+     */
+    int coalesceMinNumPartitions() {
+        final Option<?> configured = (Option<?>) conf.getConf(SQLConf$.MODULE$.COALESCE_PARTITIONS_MIN_PARTITION_NUM());
+        if (configured.isDefined()) {
+            return Math.max(((Number) configured.get()).intValue(), 1);
+        }
+        final boolean parallelismFirst =
+                (Boolean) conf.getConf(SQLConf$.MODULE$.COALESCE_PARTITIONS_PARALLELISM_FIRST());
+        return parallelismFirst ? Math.max(session.sparkContext().defaultParallelism(), 1) : 1;
+    }
+
+    /**
+     * {@code minPartitionSize} склейки, как {@code CoalesceShufflePartitions.scala:97-105}: в тестах Spark
+     * ({@code Utils.isTesting}) не больше advisory / 5.
+     */
+    long coalesceMinPartitionSize(final long advisory) {
+        final long size = ((Number) conf.getConf(SQLConf$.MODULE$.COALESCE_PARTITIONS_MIN_PARTITION_SIZE())).longValue();
+        return Utils.isTesting() ? Math.min(size, advisory / 5) : size;
     }
 
     // ------------------------------------------------------------------ журнал

@@ -1,5 +1,7 @@
 package com.vanmors.spark.extensions.extension.skew;
 
+import org.apache.spark.sql.execution.SparkPlan;
+
 /**
  * Решение «резать ли партицию и на какие куски» для одного join.
  */
@@ -11,8 +13,24 @@ interface SplitPolicy {
     /** Параметры политики для журнала (пороги, W / C и т. п.). */
     String describe();
 
-    static SplitPolicy of(final SkewJoinCandidate join, final SkewJoinConf conf) {
-        return conf.isSparkMode() ? new SparkSplitPolicy(join, conf) : new CostSplitPolicy(join, conf);
+    /**
+     * {@code spark} - {@link SparkSplitPolicy}; {@code cost} - {@link WaveSplitPolicy} при {@code costModel = waves},
+     * если join один в своей группе склейки, иначе {@link CostSplitPolicy}.
+     *
+     * @param plan весь план prep-правила: по нему видно, одна ли группа склейки у стадии join
+     */
+    static SplitPolicy of(final SkewJoinCandidate join, final SkewJoinConf conf, final SparkPlan plan) {
+        if (conf.isSparkMode()) {
+            return new SparkSplitPolicy(join, conf);
+        }
+        if (conf.wavesModel()) {
+            if (CoalescePrediction.singleGroup(plan, join)) {
+                return new WaveSplitPolicy(join, conf);
+            }
+            conf.log("SMJ %s: в стадии несколько групп склейки, модель waves не применяется, используется bound",
+                    join.join().joinType());
+        }
+        return new CostSplitPolicy(join, conf);
     }
 
     /**

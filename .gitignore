@@ -5,10 +5,7 @@ profiling/out/
 .idea/
 *.iml
 .DS_Store
-.claude/settings.local.json
-
-# workflow files of task-workflow
-.claude/tasks/
+.claude/
 
 # local notes and session context (kept on disk, referenced from CLAUDE.md)
 HANDOFF-*.md

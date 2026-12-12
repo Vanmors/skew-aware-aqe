@@ -16,10 +16,12 @@ import org.apache.spark.sql.RuntimeConfig;
 import org.apache.spark.sql.SparkSession;
 import org.apache.spark.sql.catalyst.optimizer.BuildRight$;
 import org.apache.spark.sql.execution.SparkPlan;
+import org.apache.spark.sql.execution.WholeStageCodegenExec;
 import org.apache.spark.sql.execution.adaptive.AQEShuffleReadExec;
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec;
 import org.apache.spark.sql.execution.adaptive.QueryStageExec;
 import org.apache.spark.sql.execution.joins.ShuffledHashJoinExec;
+import org.apache.spark.sql.execution.joins.SortMergeJoinExec;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -37,6 +39,8 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Random;
 import java.util.function.Predicate;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.function.ToLongFunction;
 
 import static org.apache.spark.sql.functions.count;
@@ -58,8 +62,19 @@ import static org.apache.spark.sql.functions.sum;
  *   <li>B2 - B плюс {@code HybridSkewJoin} поверх штатного разрезания: те же куски, другой алгоритм
  *   (изолирует эффект алгоритма);</li>
  *   <li>F - B плюс {@code maxShuffledHashJoinLocalMapThreshold = 64MB}: штатный {@code DynamicJoinSelection}
- *   переводит весь join в {@code ShuffledHashJoin}, штатное разрезание режет его (база сравнения для E2).</li>
+ *   переводит весь join в {@code ShuffledHashJoin}, штатное разрезание режет его (база сравнения для E2);</li>
+ *   <li>B2J, E2J - B2 и E2 с {@code hashJoin.unionPosition = join}: {@code Union} прямо над join (контроль
+ *   разрыва codegen, в B2 и E2 {@code Union} поднят до корня стадии);</li>
+ *   <li>EW - E с {@code costModel = waves}: число кусков по задачам после склейки (модель волн);</li>
+ *   <li>F64 - F с advisory по умолчанию (64MB): штатное разрезание и склейка дают большие группы, хеш-таблица
+ *   SHJ на задачу растёт («ниша» стратегии 2); может падать, упавший прогон записывается.</li>
  * </ul>
+ * <p>Упавший прогон (исключение запроса, например нехватка памяти под хеш-таблицу) не прерывает замеры: он
+ * записывается с {@code failed = true} и классом ошибки, медианы сводки считаются по успешным прогонам.
+ * <p>Колонки сверх времени и памяти: spill стадии join (сумма и максимум по задаче), строки выхода SMJ и SHJ
+ * (и нс на строку в сводке), есть ли {@code WholeStageCodegenExec} в итоговом плане (проверка, что
+ * {@code -Dspark.sql.codegen.wholeStage=false} дошёл до сессии). Сценарий N:M «горячий ключ x c копий»:
+ * {@code -Dbench.dist=hot -Dbench.dupKeys=1 -Dbench.dupCopies=c}.
  * <p>Память задачи: {@code peakExecutionMemory} не учитывает хеш-таблицу {@code ShuffledHashJoin}, поэтому
  * для сравнения E2 / B2 / F с остальными смотреть {@code peakOnHeapExecutionMemory}. Задачи веток SMJ и SHJ
  * одной стадии слушатель по {@code stageId} не различает; «задачи без сортировки» - задачи стадии join с
@@ -69,7 +84,7 @@ import static org.apache.spark.sql.functions.sum;
  * её с E2 нельзя.
  * <p>Расширение {@code SkewExtensions} подключено всегда, правило включается и выключается runtime-настройкой
  * {@code spark.vanmors.skewJoin.enabled} в каждом варианте. Набор вариантов: {@code bench.variants}
- * (по умолчанию {@code A,B,C,D,E}; E2, B2, F - только явно, например {@code -Dbench.variants=A,B,E,E2,B2,F}).
+ * (по умолчанию {@code A,B,C,D,E}; остальные - только явно, например {@code -Dbench.variants=A,B,E,E2,B2,F}).
  * Все варианты выполняются в одной сессии: прогрев, затем {@code bench.runs} раундов,
  * порядок вариантов внутри раунда перемешивается. Результаты: CSV по каждому прогону и
  * сводка с медианами в {@code bench-results/}.
@@ -108,7 +123,14 @@ public final class SkewJoinBenchmark {
         E("стратегия 1 (модель)", false, null, null, SkewJoinConf.MODE_COST, false, null),
         E2("стратегия 2 (модель + hash)", false, null, null, SkewJoinConf.MODE_COST, true, null),
         B2("skew вкл., 1MB / 1MB + hash", true, "1MB", "1MB", null, true, null),
-        F("SHJ на весь join, skew вкл., 1MB / 1MB", true, "1MB", "1MB", null, false, "64MB");
+        F("SHJ на весь join, skew вкл., 1MB / 1MB", true, "1MB", "1MB", null, false, "64MB"),
+        B2J("skew вкл., 1MB / 1MB + hash, Union над join", true, "1MB", "1MB", null, true, null,
+                SkewJoinConf.UNION_JOIN, null),
+        E2J("стратегия 2, Union над join", false, null, null, SkewJoinConf.MODE_COST, true, null,
+                SkewJoinConf.UNION_JOIN, null),
+        EW("стратегия 1, модель с волнами", false, null, null, SkewJoinConf.MODE_COST, false, null,
+                null, SkewJoinConf.COST_MODEL_WAVES),
+        F64("SHJ на весь join, advisory по умолчанию", true, "1MB", null, null, false, "64MB");
 
         final String title;
         final boolean skewJoin;
@@ -120,9 +142,20 @@ public final class SkewJoinBenchmark {
         final boolean hashJoin;
         /** {@code maxShuffledHashJoinLocalMapThreshold}; {@code null} - значение Spark по умолчанию (0, SHJ не выбирается). */
         final String localMapThreshold;
+        /** {@code hashJoin.unionPosition}; {@code null} - значение по умолчанию ({@code lifted}). */
+        final String unionPosition;
+        /** {@code costModel}; {@code null} - значение по умолчанию ({@code bound}). */
+        final String costModel;
 
         Variant(String title, boolean skewJoin, String threshold, String advisory, String ruleMode,
                 boolean hashJoin, String localMapThreshold) {
+            this(title, skewJoin, threshold, advisory, ruleMode, hashJoin, localMapThreshold, null, null);
+        }
+
+        Variant(String title, boolean skewJoin, String threshold, String advisory, String ruleMode,
+                boolean hashJoin, String localMapThreshold, String unionPosition, String costModel) {
+            this.unionPosition = unionPosition;
+            this.costModel = costModel;
             this.title = title;
             this.skewJoin = skewJoin;
             this.threshold = threshold;
@@ -140,6 +173,8 @@ public final class SkewJoinBenchmark {
             setOrUnset(conf, SkewJoinConf.MODE, ruleMode);
             conf.set(SkewJoinConf.HASH_JOIN_ENABLED, String.valueOf(hashJoin));
             setOrUnset(conf, LOCAL_MAP_THRESHOLD, localMapThreshold);
+            setOrUnset(conf, SkewJoinConf.UNION_POSITION, unionPosition);
+            setOrUnset(conf, SkewJoinConf.COST_MODEL, costModel);
         }
 
         private static void setOrUnset(RuntimeConfig conf, String key, String value) {
@@ -158,7 +193,9 @@ public final class SkewJoinBenchmark {
                      long totalGcMs, long totalSpill, long maxJvmHeap, int failedTasks,
                      long joinMinTaskMs, long joinTotalTaskMs, long joinMaxTaskReadBytes, long joinTotalReadBytes,
                      long joinMaxPeakOnHeap, long joinSumPeakOnHeap, long joinMaxPeakOnHeapNoSort,
-                     boolean hashInPlan, int shjTasks, long buildDataSizePerTask) {
+                     boolean hashInPlan, int shjTasks, long buildDataSizePerTask,
+                     boolean failed, String error, long joinSpill, long joinMaxTaskSpill, boolean codegen,
+                     long joinOutputRows, long shjOutputRows) {
     }
 
     private SkewJoinBenchmark() {
@@ -196,10 +233,16 @@ public final class SkewJoinBenchmark {
                 results.add(r);
                 System.out.printf(Locale.ROOT,
                         "[bench] round %d%s %s: wall=%d ms, join: %d tasks, stage=%d ms, max task=%d ms, "
-                                + "GC=%d ms, peak exec mem=%s, peak on-heap=%s, skew=%s, hash=%s (%d tasks), correct=%s%n",
+                                + "GC=%d ms, peak exec mem=%s, peak on-heap=%s, spill=%s, skew=%s, hash=%s (%d tasks), "
+                                + "correct=%s%s%n",
                         round, warmup ? " (warmup)" : "", v, r.wallMs(), r.joinTasks(), r.joinStageMs(),
                         r.joinMaxTaskMs(), r.joinGcMs(), mib(r.joinMaxPeakExecMem()), mib(r.joinMaxPeakOnHeap()),
-                        r.skewInPlan(), r.hashInPlan(), r.shjTasks(), r.correct());
+                        mib(r.joinSpill()), r.skewInPlan(), r.hashInPlan(), r.shjTasks(), r.correct(),
+                        r.failed() ? ", FAILED: " + r.error() : "");
+                if (r.failed()) {
+                    // исполнитель мог умереть от OOM, standalone поднимет новый
+                    waitForExecutors(spark, expectedExecutors);
+                }
             }
         }
 
@@ -262,20 +305,35 @@ public final class SkewJoinBenchmark {
         spark.sparkContext().listenerBus().waitUntilEmpty();
         listener.reset();
         long start = System.nanoTime();
-        List<Row> rows = q.collectAsList();
+        List<Row> rows = null;
+        String error = null;
+        try {
+            rows = q.collectAsList();
+        } catch (Exception e) {
+            // упавший вариант (например, нехватка памяти под хеш-таблицу) записывается, замеры продолжаются
+            error = describe(e);
+        }
         long wallMs = (System.nanoTime() - start) / 1_000_000;
         spark.sparkContext().listenerBus().waitUntilEmpty();   // дождаться событий onTaskEnd
 
-        Row row = rows.get(0);
-        boolean correct = row.getLong(0) == expected[0] && row.getLong(1) == expected[1];
-        SparkPlan executed = ((org.apache.spark.sql.classic.Dataset<?>) q).queryExecution().executedPlan();
-        boolean skewInPlan = executed.toString().contains("skew=true");
-        List<ShuffledHashJoinExec> hashJoins = planNodes(executed).stream()
+        boolean failed = error != null;
+        boolean correct = !failed && rows.get(0).getLong(0) == expected[0] && rows.get(0).getLong(1) == expected[1];
+        // У упавшего прогона план не достроен: поля плана остаются по умолчанию
+        List<SparkPlan> planNodes = failed ? List.of()
+                : planNodes(((org.apache.spark.sql.classic.Dataset<?>) q).queryExecution().executedPlan());
+        boolean skewInPlan = planNodes.stream().anyMatch(n -> n instanceof SortMergeJoinExec smj && smj.isSkewJoin()
+                || n instanceof ShuffledHashJoinExec shj && shj.isSkewJoin());
+        List<ShuffledHashJoinExec> hashJoins = planNodes.stream()
                 .filter(ShuffledHashJoinExec.class::isInstance)
                 .map(ShuffledHashJoinExec.class::cast)
                 .toList();
         int shjTasks = hashJoins.stream().mapToInt(SkewJoinBenchmark::tasksOf).sum();
         long buildDataSize = hashJoins.stream().mapToLong(j -> j.metrics().apply("buildDataSize").value()).sum();
+        boolean codegen = planNodes.stream().anyMatch(WholeStageCodegenExec.class::isInstance);
+        long shjOutputRows = hashJoins.stream().mapToLong(SkewJoinBenchmark::outputRows).sum();
+        long joinOutputRows = shjOutputRows + planNodes.stream()
+                .filter(SortMergeJoinExec.class::isInstance)
+                .mapToLong(SkewJoinBenchmark::outputRows).sum();
 
         List<TaskRecord> tasks = listener.tasks();
         // Стадия join читает обе стороны соединения: у неё два родителя
@@ -310,7 +368,31 @@ public final class SkewJoinBenchmark {
                         TaskRecord::peakOnHeapExecutionMemory),
                 !hashJoins.isEmpty(),
                 shjTasks,
-                shjTasks == 0 ? 0 : buildDataSize / shjTasks);
+                shjTasks == 0 ? 0 : buildDataSize / shjTasks,
+                failed,
+                error == null ? "" : error,
+                sumOf(joinTasks, t -> t.memorySpilled() + t.diskSpilled()),
+                max(joinTasks, t -> t.memorySpilled() + t.diskSpilled()),
+                codegen,
+                joinOutputRows,
+                shjOutputRows);
+    }
+
+    /** Класс исключения и начало сообщения, без переводов строк и запятых (поле CSV). */
+    private static String describe(Exception e) {
+        Throwable root = e;
+        while (root.getCause() != null && root.getCause() != root) {
+            root = root.getCause();
+        }
+        String message = String.valueOf(root.getMessage()).replaceAll("[\\r\\n,\"]+", " ").trim();
+        // Падение задачи приходит на драйвер как SparkException, исключение исполнителя - в тексте сообщения
+        Matcher executorError = Pattern.compile("[\\w$.]+(?:Exception|Error)\\b").matcher(message);
+        String cause = executorError.find() ? " [" + executorError.group() + "]" : "";
+        return root.getClass().getSimpleName() + cause + ": " + message.substring(0, Math.min(120, message.length()));
+    }
+
+    private static long outputRows(SparkPlan join) {
+        return join.metrics().apply("numOutputRows").value();
     }
 
     /** Все узлы итогового плана AQE, с заходом в стадии. */
@@ -396,7 +478,8 @@ public final class SkewJoinBenchmark {
                 + "join_max_peak_exec_mem_bytes,total_gc_ms,total_spill_bytes,max_jvm_heap_bytes,failed_tasks,"
                 + "join_min_task_ms,join_total_task_ms,join_max_task_read_bytes,join_total_read_bytes,"
                 + "join_max_peak_on_heap_bytes,join_sum_peak_on_heap_bytes,join_max_peak_on_heap_no_sort_bytes,"
-                + "hash_in_plan,shj_tasks,build_data_size_per_task_bytes\n");
+                + "hash_in_plan,shj_tasks,build_data_size_per_task_bytes,failed,error,join_spill_bytes,"
+                + "join_max_task_spill_bytes,codegen,join_output_rows,shj_output_rows\n");
         for (RunResult r : results) {
             sb.append(String.join(",",
                     r.variant().name(), str(r.round()), str(r.warmup()), str(r.wallMs()), str(r.correct()),
@@ -406,7 +489,9 @@ public final class SkewJoinBenchmark {
                     str(r.failedTasks()), str(r.joinMinTaskMs()), str(r.joinTotalTaskMs()),
                     str(r.joinMaxTaskReadBytes()), str(r.joinTotalReadBytes()),
                     str(r.joinMaxPeakOnHeap()), str(r.joinSumPeakOnHeap()), str(r.joinMaxPeakOnHeapNoSort()),
-                    str(r.hashInPlan()), str(r.shjTasks()), str(r.buildDataSizePerTask()))).append('\n');
+                    str(r.hashInPlan()), str(r.shjTasks()), str(r.buildDataSizePerTask()),
+                    str(r.failed()), r.error(), str(r.joinSpill()), str(r.joinMaxTaskSpill()), str(r.codegen()),
+                    str(r.joinOutputRows()), str(r.shjOutputRows()))).append('\n');
         }
         Files.writeString(file, sb.toString());
     }
@@ -422,6 +507,8 @@ public final class SkewJoinBenchmark {
                         | Master | %s |
                         | Приложение | `%s` |
                         | Исполнители | %d × %s ядра × %s (cores.max = %s) |
+                        | Память (из spark.conf) | spark.executor.memory = %s, spark.memory.fraction = %s |
+                        | whole-stage codegen | spark.sql.codegen.wholeStage = %s |
                         | defaultParallelism | %d |
                         | Данные | %s |
                         | Размер | %,d транзакций, %,d пользователей, %d map-задач, shuffle.partitions = 200%s |
@@ -432,7 +519,11 @@ public final class SkewJoinBenchmark {
                 spark.version(), System.getProperty("java.version"), master, spark.sparkContext().applicationId(),
                 spark.sparkContext().statusTracker().getExecutorInfos().length - 1,
                 conf.get("spark.executor.cores", "?"), conf.get("spark.executor.memory", "?"),
-                conf.get("spark.cores.max", "?"), spark.sparkContext().defaultParallelism(),
+                conf.get("spark.cores.max", "?"),
+                spark.conf().get("spark.executor.memory", "не задано"),
+                spark.conf().get("spark.memory.fraction", "не задано (0.6)"),
+                spark.conf().get("spark.sql.codegen.wholeStage", "true"),
+                spark.sparkContext().defaultParallelism(),
                 data.distribution().label() + ", users: " + data.dimension().label() + ", seed " + data.seed(),
                 data.numTransactions(), data.numUsers(), MAP_PARTITIONS,
                 data.isWithinResearchRanges() ? "" : " (меньше диапазонов исследования - отладка)",
@@ -440,47 +531,65 @@ public final class SkewJoinBenchmark {
                 skew.top10Share() * 100, skew.expectedTop10Share() * 100,
                 skew.top100Share() * 100, skew.expectedTop100Share() * 100,
                 WARMUP, RUNS, SEED,
-                "SkewExtensions; RuntimeSkewJoin в вариантах D (spark), E и E2 (cost); "
-                        + "HybridSkewJoin в вариантах E2 и B2");
+                "SkewExtensions; RuntimeSkewJoin в вариантах D (spark), E, E2, E2J, EW (cost); "
+                        + "HybridSkewJoin в вариантах E2, E2J, B2, B2J");
     }
 
     private static String summary(List<RunResult> results) {
         StringBuilder sb = new StringBuilder("""
-                ## Результаты (медиана по замерам, прогрев не учитывается)
+                ## Результаты (медиана по успешным замерам, прогрев не учитывается)
 
-                | Вариант | Время запроса, мс (мин-макс) | Задач join | Стадия join, мс | Самая долгая задача, мс | Медианная задача, мс | GC в join, мс | Макс. GC задачи, мс | Пик памяти задачи | Пик on-heap задачи (макс.) | Сумма пиков on-heap | Пик задач без сортировки | Пик кучи исполнителя | Spill | skew в плане | hash в плане | buildDataSize / задачу | Ответ верный |
-                |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+                | Вариант | Упал (n из m) | Время запроса, мс (мин-макс) | Задач join | Стадия join, мс | Самая долгая задача, мс | Медианная задача, мс | GC в join, мс | Макс. GC задачи, мс | Пик памяти задачи | Пик on-heap задачи (макс.) | Сумма пиков on-heap | Пик задач без сортировки | Пик кучи исполнителя | Spill (все стадии) | Spill стадии join | Макс. spill задачи join | Строк выхода join | Из них SHJ | нс / строку выхода | codegen | skew в плане | hash в плане | buildDataSize / задачу | Ответ верный |
+                |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
                 """);
         for (Variant v : Variant.values()) {
             List<RunResult> rs = results.stream().filter(r -> r.variant() == v && !r.warmup()).toList();
             if (rs.isEmpty()) {
                 continue;
             }
+            List<RunResult> ok = rs.stream().filter(r -> !r.failed()).toList();
+            String failures = (rs.size() - ok.size()) + " из " + rs.size();
+            if (ok.isEmpty()) {
+                sb.append(String.format(Locale.ROOT, "| %s - %s | %s |%s%n", v, v.title, failures,
+                        " - |".repeat(23)));
+                continue;
+            }
+            long joinRows = median(ok, RunResult::joinOutputRows);
+            long totalTaskMs = median(ok, RunResult::joinTotalTaskMs);
             sb.append(String.format(Locale.ROOT,
-                    "| %s - %s | %d (%d-%d) | %d | %d | %d | %d | %d | %d | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |%n",
-                    v, v.title,
-                    median(rs, RunResult::wallMs), min(rs, RunResult::wallMs), maxR(rs, RunResult::wallMs),
-                    median(rs, RunResult::joinTasks),
-                    median(rs, RunResult::joinStageMs),
-                    median(rs, RunResult::joinMaxTaskMs),
-                    median(rs, RunResult::joinMedianTaskMs),
-                    median(rs, RunResult::joinGcMs),
-                    median(rs, RunResult::joinMaxTaskGcMs),
-                    mib(median(rs, RunResult::joinMaxPeakExecMem)),
-                    mib(median(rs, RunResult::joinMaxPeakOnHeap)),
-                    mib(median(rs, RunResult::joinSumPeakOnHeap)),
-                    mib(median(rs, RunResult::joinMaxPeakOnHeapNoSort)),
-                    mib(median(rs, RunResult::maxJvmHeap)),
-                    mib(median(rs, RunResult::totalSpill)),
-                    yesNo(rs, RunResult::skewInPlan),
-                    yesNo(rs, RunResult::hashInPlan),
-                    mib(median(rs, RunResult::buildDataSizePerTask)),
-                    rs.stream().allMatch(RunResult::correct) ? "да" : "НЕТ"));
+                    "| %s - %s | %s | %d (%d-%d) | %d | %d | %d | %d | %d | %d | %s | %s | %s | %s | %s | %s | %s | %s "
+                            + "| %d | %d | %s | %s | %s | %s | %s | %s |%n",
+                    v, v.title, failures,
+                    median(ok, RunResult::wallMs), min(ok, RunResult::wallMs), maxR(ok, RunResult::wallMs),
+                    median(ok, RunResult::joinTasks),
+                    median(ok, RunResult::joinStageMs),
+                    median(ok, RunResult::joinMaxTaskMs),
+                    median(ok, RunResult::joinMedianTaskMs),
+                    median(ok, RunResult::joinGcMs),
+                    median(ok, RunResult::joinMaxTaskGcMs),
+                    mib(median(ok, RunResult::joinMaxPeakExecMem)),
+                    mib(median(ok, RunResult::joinMaxPeakOnHeap)),
+                    mib(median(ok, RunResult::joinSumPeakOnHeap)),
+                    mib(median(ok, RunResult::joinMaxPeakOnHeapNoSort)),
+                    mib(median(ok, RunResult::maxJvmHeap)),
+                    mib(median(ok, RunResult::totalSpill)),
+                    mib(median(ok, RunResult::joinSpill)),
+                    mib(median(ok, RunResult::joinMaxTaskSpill)),
+                    joinRows,
+                    median(ok, RunResult::shjOutputRows),
+                    joinRows == 0 ? "-" : String.format(Locale.ROOT, "%.1f", totalTaskMs * 1e6 / joinRows),
+                    yesNo(ok, RunResult::codegen),
+                    yesNo(ok, RunResult::skewInPlan),
+                    yesNo(ok, RunResult::hashInPlan),
+                    mib(median(ok, RunResult::buildDataSizePerTask)),
+                    ok.stream().allMatch(RunResult::correct) ? "да" : "НЕТ"));
         }
         sb.append("""
 
                 «Пик задач без сортировки» имеет смысл только для вариантов с hash join (E2, B2, F): это пик задач SHJ.
                 У A-E в колонку попадают пустые задачи или задачи без сортировки, сравнивать её с E2 нельзя.
+                «нс / строку выхода» - сумма времени задач стадии join, делённая на строки выхода SMJ и SHJ.
+                Упавшие прогоны не входят ни в медианы, ни в «Ответ верный» (только успешные замеры), их число - в «Упал (n из m)».
                 """);
         return sb.toString();
     }
@@ -491,14 +600,17 @@ public final class SkewJoinBenchmark {
      */
     private static String workSummary(List<RunResult> results, int cores) {
         StringBuilder sb = new StringBuilder(String.format(Locale.ROOT, """
-                ## Работа стадии join (медиана по замерам, ядер C = %d)
+                ## Работа стадии join (медиана по успешным замерам, ядер C = %d)
 
                 | Вариант | Задач | Задача мин / медиана / макс, мс | Сумма задач, мс | Сумма / C, мс | Стадия, мс | Стадия / (сумма / C) | Всего прочитано W | W / C | Макс. чтение задачи S | S / (W / C) |
                 |---|---|---|---|---|---|---|---|---|---|---|
                 """, cores));
         for (Variant v : Variant.values()) {
-            List<RunResult> rs = results.stream().filter(r -> r.variant() == v && !r.warmup()).toList();
+            List<RunResult> rs = results.stream().filter(r -> r.variant() == v && !r.warmup() && !r.failed()).toList();
             if (rs.isEmpty()) {
+                if (results.stream().anyMatch(r -> r.variant() == v && !r.warmup())) {
+                    sb.append(String.format(Locale.ROOT, "| %s |%s%n", v, " - |".repeat(10)));
+                }
                 continue;
             }
             long total = median(rs, RunResult::joinTotalTaskMs);

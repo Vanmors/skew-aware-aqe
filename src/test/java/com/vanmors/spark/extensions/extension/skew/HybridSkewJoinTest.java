@@ -15,6 +15,8 @@ import org.apache.spark.sql.catalyst.optimizer.BuildLeft$;
 import org.apache.spark.sql.catalyst.optimizer.BuildRight$;
 import org.apache.spark.sql.catalyst.plans.logical.Statistics;
 import org.apache.spark.sql.execution.CoalescedPartitionSpec;
+import org.apache.spark.sql.execution.FilterExec;
+import org.apache.spark.sql.execution.GenerateExec;
 import org.apache.spark.sql.execution.InputAdapter;
 import org.apache.spark.sql.execution.PartialReducerPartitionSpec;
 import org.apache.spark.sql.execution.QueryExecution;
@@ -28,6 +30,7 @@ import org.apache.spark.sql.execution.adaptive.AQEShuffleReadExec;
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec;
 import org.apache.spark.sql.execution.adaptive.QueryStageExec;
 import org.apache.spark.sql.execution.adaptive.ShuffleQueryStageExec;
+import org.apache.spark.sql.execution.aggregate.HashAggregateExec;
 import org.apache.spark.sql.execution.datasources.WriteFilesExec;
 import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec;
 import org.apache.spark.sql.execution.exchange.ValidateRequirements;
@@ -44,16 +47,21 @@ import java.nio.file.Path;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.Deque;
 import java.util.Iterator;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 
+import static org.apache.spark.sql.functions.array;
 import static org.apache.spark.sql.functions.col;
 import static org.apache.spark.sql.functions.count;
+import static org.apache.spark.sql.functions.countDistinct;
 import static org.apache.spark.sql.functions.desc;
+import static org.apache.spark.sql.functions.explode;
 import static org.apache.spark.sql.functions.hash;
 import static org.apache.spark.sql.functions.lit;
+import static org.apache.spark.sql.functions.monotonically_increasing_id;
 import static org.apache.spark.sql.functions.pmod;
 import static org.apache.spark.sql.functions.sum;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -106,6 +114,7 @@ class HybridSkewJoinTest {
         spark.conf().set(SkewJoinConf.MIN_PARTITION_SIZE, "0");
         spark.conf().set(SkewJoinConf.HASH_JOIN_ENABLED, "true");
         spark.conf().unset(SkewJoinConf.HASH_BUILD_MAX_SIZE);
+        spark.conf().unset(SkewJoinConf.UNION_POSITION);
         spark.conf().set(SkewJoinConf.LOG, "false");
     }
 
@@ -125,6 +134,123 @@ class HybridSkewJoinTest {
         assertHashJoinOverPieces(nodes, BuildRight$.MODULE$);
         assertFalse(readsOf(skewSortMergeJoins(nodes).get(0)).stream().anyMatch(AQEShuffleReadExec::hasSkewedPartition),
                 plan(q));
+    }
+
+    @Test
+    void apply_whenAggregateOverJoin_liftsUnionToStageRoot() {
+        // Execution
+        SyntheticDataGenerator gen = generator(KeyDistribution.hotKeys(1, 0.8));
+        Dataset<Row> q = joinAggregate(gen.generateTransactions(8), gen.generateUsers(4), "inner");
+        Row row = q.collectAsList().get(0);
+
+        // Verification: every branch is one codegen block with the partial aggregate fused with its join
+        assertAnswer(gen.expectedJoinAggregate(gen.generateTransactions(8)), row);
+        UnionExec union = unionInJoinStage(nodes(q));
+        List<SparkPlan> joins = ScalaInterop.toJava(union.children()).stream()
+                .map(HybridSkewJoinTest::joinFusedWithAggregate).toList();
+        assertEquals(2, joins.size(), union.toString());
+        assertTrue(joins.stream().anyMatch(SortMergeJoinExec.class::isInstance), union.toString());
+        assertTrue(joins.stream().anyMatch(ShuffledHashJoinExec.class::isInstance), union.toString());
+    }
+
+    @Test
+    void apply_whenUnionPositionJoin_putsUnionOverJoin() {
+        // Execution
+        spark.conf().set(SkewJoinConf.UNION_POSITION, SkewJoinConf.UNION_JOIN);
+        SyntheticDataGenerator gen = generator(KeyDistribution.hotKeys(1, 0.8));
+        Dataset<Row> q = joinAggregate(gen.generateTransactions(8), gen.generateUsers(4), "inner");
+        Row row = q.collectAsList().get(0);
+
+        // Verification: each union branch is a codegen block rooted at the join
+        assertAnswer(gen.expectedJoinAggregate(gen.generateTransactions(8)), row);
+        List<UnionExec> unions = nodes(q).stream().filter(UnionExec.class::isInstance).map(UnionExec.class::cast)
+                .toList();
+        assertEquals(1, unions.size(), plan(q));
+        for (SparkPlan branch : ScalaInterop.toJava(unions.get(0).children())) {
+            SparkPlan root = branch instanceof WholeStageCodegenExec codegen ? codegen.child() : branch;
+            assertTrue(root instanceof SortMergeJoinExec || root instanceof ShuffledHashJoinExec, plan(q));
+        }
+        assertHashJoinOverPieces(nodes(q), BuildRight$.MODULE$);
+    }
+
+    @Test
+    void apply_whenFilterOverJoin_duplicatesFilterInBranches() {
+        // Execution: a predicate on the right side that keeps null rows stays above a left outer join
+        SyntheticDataGenerator gen = generator(KeyDistribution.hotKeys(1, 0.8));
+        Dataset<Row> q = filteredLeftOuterJoin(gen);
+        Row row = q.collectAsList().get(0);
+        spark.conf().set(SkewJoinConf.HASH_JOIN_ENABLED, "false");
+        Dataset<Row> reference = filteredLeftOuterJoin(gen);
+        Row referenceRow = reference.collectAsList().get(0);
+
+        // Verification
+        assertEquals(referenceRow, row);
+        assertTrue(localNodes(stageWithJoin(nodes(reference))).stream().anyMatch(FilterExec.class::isInstance),
+                plan(reference));
+        UnionExec union = unionInJoinStage(nodes(q));
+        for (SparkPlan branch : ScalaInterop.toJava(union.children())) {
+            assertTrue(localNodes(branch).stream().anyMatch(FilterExec.class::isInstance), union.toString());
+        }
+        assertHashJoinOverPieces(nodes(q), BuildRight$.MODULE$);
+    }
+
+    @Test
+    void apply_whenGroupByAfterJoin_keepsAnswer() {
+        // Execution
+        SyntheticDataGenerator gen = generator(KeyDistribution.hotKeys(1, 0.8));
+        Dataset<Row> q = groupedByAmount(gen);
+        List<Row> rows = sorted(q.collectAsList());
+        spark.conf().set(SkewJoinConf.HASH_JOIN_ENABLED, "false");
+        List<Row> reference = sorted(groupedByAmount(gen).collectAsList());
+
+        // Verification: the partial aggregate with grouping keys is repeated in both branches
+        assertEquals(reference, rows);
+        assertEquals(10, rows.size());
+        UnionExec union = unionInJoinStage(nodes(q));
+        for (SparkPlan branch : ScalaInterop.toJava(union.children())) {
+            assertTrue(localNodes(branch).stream().anyMatch(node -> node instanceof HashAggregateExec agg
+                    && !agg.groupingExpressions().isEmpty()), union.toString());
+        }
+        assertHashJoinOverPieces(nodes(q), BuildRight$.MODULE$);
+    }
+
+    @Test
+    void apply_whenNondeterministicProjectOverJoin_keepsSortMergeJoin() {
+        // Execution: monotonically_increasing_id takes the partition index, which restarts in every union branch;
+        // amount stays in the shuffle, otherwise the hot key compresses too well to be split
+        SyntheticDataGenerator gen = generator(KeyDistribution.hotKeys(1, 0.8));
+        Dataset<Row> transactions = gen.generateTransactions(8);
+        Dataset<Row> users = gen.generateUsers(4);
+        Dataset<Row> q = transactions.join(users, transactions.col("user_id").equalTo(users.col("user_id")))
+                .withColumn("id", monotonically_increasing_id())
+                .agg(count(lit(1)).as("rows"), sum("amount").as("checksum"), countDistinct("id").as("ids"));
+        Row row = q.collectAsList().get(0);
+
+        // Verification
+        assertAnswer(gen.expectedJoinAggregate(gen.generateTransactions(8)), row);
+        assertEquals(row.getLong(0), row.getLong(2));
+        assertTrue(hashJoins(nodes(q)).isEmpty(), plan(q));
+        assertEquals(1, skewSortMergeJoins(nodes(q)).size(), plan(q));
+    }
+
+    @Test
+    void apply_whenCodegenNodeAboveJoin_keepsSortMergeJoin() {
+        // Execution: GenerateExec (explode) supports codegen and is not repeated in the branches
+        SyntheticDataGenerator gen = generator(KeyDistribution.hotKeys(1, 0.8));
+        Dataset<Row> transactions = gen.generateTransactions(8);
+        Dataset<Row> users = gen.generateUsers(4);
+        Dataset<Row> q = transactions.join(users, transactions.col("user_id").equalTo(users.col("user_id")))
+                .select(explode(array(transactions.col("amount"), transactions.col("amount"))).as("a"))
+                .agg(count(lit(1)).as("rows"), sum("a").as("checksum"));
+        Row row = q.collectAsList().get(0);
+
+        // Verification
+        long[] expected = gen.expectedJoinAggregate(gen.generateTransactions(8));
+        assertAnswer(new long[]{2 * expected[0], 2 * expected[1]}, row);
+        List<SparkPlan> nodes = nodes(q);
+        assertTrue(nodes.stream().anyMatch(GenerateExec.class::isInstance), plan(q));
+        assertTrue(hashJoins(nodes).isEmpty(), plan(q));
+        assertEquals(1, skewSortMergeJoins(nodes).size(), plan(q));
     }
 
     @Test
@@ -456,6 +582,30 @@ class HybridSkewJoinTest {
     }
 
     @Test
+    void rewritePlan_whenLifted_unionIsStageRoot() {
+        // Execution
+        SparkPlan stagePlan = strategy1JoinStage();
+        SparkPlan rewritten = HybridSkewJoin.rewritePlan(stagePlan, settings(), ValidateRequirements::validate);
+
+        // Verification
+        assertTrue(rewritten instanceof UnionExec, rewritten.toString());
+        assertTrue(ScalaInterop.toJava(rewritten.children()).stream().allMatch(HashAggregateExec.class::isInstance),
+                rewritten.toString());
+    }
+
+    @Test
+    void rewritePlan_whenUnionPositionJoinAndStageOutputIsOrderedByJoin_returnsOriginalPlan() {
+        // Execution
+        SortMergeJoinExec join = (SortMergeJoinExec) localNodes(strategy1JoinStage()).stream()
+                .filter(SortMergeJoinExec.class::isInstance).findFirst().orElseThrow();
+        spark.conf().set(SkewJoinConf.UNION_POSITION, SkewJoinConf.UNION_JOIN);
+        SparkPlan result = HybridSkewJoin.rewritePlan(join, settings(), ValidateRequirements::validate);
+
+        // Verification
+        assertSame(join, result);
+    }
+
+    @Test
     void rewritePlan_whenStageOutputIsOrderedByJoin_returnsOriginalPlan() {
         // Execution: the join itself is the stage root, its output is sorted by the key, the union is not
         SortMergeJoinExec join = (SortMergeJoinExec) localNodes(strategy1JoinStage()).stream()
@@ -479,6 +629,61 @@ class HybridSkewJoinTest {
                 .map(exchange -> withoutCodegen(((ShuffleExchangeExec) exchange).child()))
                 .filter(child -> !skewSortMergeJoins(localNodes(child)).isEmpty())
                 .findFirst().orElseThrow();
+    }
+
+    /** The union of strategy 2 as the root of the join stage: the child of its exchange. */
+    private static UnionExec unionInJoinStage(List<SparkPlan> nodes) {
+        return nodes.stream()
+                .filter(node -> node instanceof ShuffleExchangeExec exchange && exchange.child() instanceof UnionExec)
+                .map(node -> (UnionExec) ((ShuffleExchangeExec) node).child())
+                .findFirst().orElseThrow(() -> new AssertionError("no union under an exchange: " + nodes.get(0)));
+    }
+
+    /** The plan under the exchange of the join stage. */
+    private static SparkPlan stageWithJoin(List<SparkPlan> nodes) {
+        return nodes.stream()
+                .filter(ShuffleExchangeExec.class::isInstance)
+                .map(exchange -> ((ShuffleExchangeExec) exchange).child())
+                .filter(child -> localNodes(child).stream().anyMatch(SortMergeJoinExec.class::isInstance))
+                .findFirst().orElseThrow();
+    }
+
+    /**
+     * The join of a codegen block whose root chain (no {@code InputAdapter}) passes a {@code HashAggregateExec}
+     * before reaching the join.
+     */
+    private static SparkPlan joinFusedWithAggregate(SparkPlan branch) {
+        assertTrue(branch instanceof WholeStageCodegenExec, branch.toString());
+        SparkPlan node = ((WholeStageCodegenExec) branch).child();
+        boolean aggregate = false;
+        while (!(node instanceof SortMergeJoinExec || node instanceof ShuffledHashJoinExec)) {
+            assertFalse(node instanceof InputAdapter, branch.toString());
+            assertEquals(1, node.children().size(), branch.toString());
+            aggregate |= node instanceof HashAggregateExec;
+            node = node.children().head();
+        }
+        assertTrue(aggregate, branch.toString());
+        return node;
+    }
+
+    private static Dataset<Row> filteredLeftOuterJoin(SyntheticDataGenerator gen) {
+        Dataset<Row> transactions = gen.generateTransactions(8);
+        Dataset<Row> users = gen.generateUsers(4);
+        return transactions.join(users, transactions.col("user_id").equalTo(users.col("user_id")), "left_outer")
+                .filter(users.col("user_id").isNull().or(pmod(users.col("user_id"), lit(2)).equalTo(0)))
+                .agg(count(lit(1)).as("rows"), sum("amount").as("checksum"));
+    }
+
+    private static Dataset<Row> groupedByAmount(SyntheticDataGenerator gen) {
+        Dataset<Row> transactions = gen.generateTransactions(8);
+        Dataset<Row> users = gen.generateUsers(4);
+        return transactions.join(users, transactions.col("user_id").equalTo(users.col("user_id")))
+                .groupBy(pmod(transactions.col("amount"), lit(10)).as("bucket"))
+                .agg(count(lit(1)).as("rows"), sum("amount").as("checksum"));
+    }
+
+    private static List<Row> sorted(List<Row> rows) {
+        return rows.stream().sorted(Comparator.comparingLong(r -> r.getLong(0))).toList();
     }
 
     private static SkewJoinConf settings() {

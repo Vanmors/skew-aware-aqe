@@ -13,7 +13,6 @@ import org.apache.spark.sql.execution.ShufflePartitionSpec;
 import org.apache.spark.sql.execution.SortExec;
 import org.apache.spark.sql.execution.SparkPlan;
 import org.apache.spark.sql.execution.TakeOrderedAndProjectExec;
-import org.apache.spark.sql.execution.UnionExec;
 import org.apache.spark.sql.execution.adaptive.AQEShuffleReadExec;
 import org.apache.spark.sql.execution.adaptive.AQEShuffleReadExec$;
 import org.apache.spark.sql.execution.adaptive.ShuffleQueryStageExec;
@@ -29,6 +28,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
 import java.util.List;
+import java.util.Optional;
 import java.util.function.Predicate;
 
 /**
@@ -51,6 +51,30 @@ import java.util.function.Predicate;
  * <p>
  * {@link HashJoinPolicy} decides which split partitions go to the hash join, {@link HybridBranches} distributes
  * the tasks between the branches.
+ * <p>
+ * Position of the union ({@link SkewJoinConf#UNION_POSITION}):
+ * <ul>
+ *   <li>{@code lifted} (default): the chain of {@code Project}, {@code Filter} and partial {@code HashAggregate}
+ *   over the join is repeated in every branch and the union replaces its top ({@link UnionLift}). The join is
+ *   rewritten only when that place is safe: the stage root or under a node without codegen. Otherwise the union
+ *   would make the join the root of its codegen block and every output row would be copied, so the join stays in
+ *   strategy 1. Together with the root ordering check below, in practice this rewrites a join under a partial
+ *   aggregate or under a top-N;</li>
+ *   <li>{@code join}: the union right over the join, as before (a control in the experiments).</li>
+ * </ul>
+ * <p>
+ * Stage phase of the strategy selection (the prep phase is in {@link RuntimeSkewJoin}); every refusal except step 1
+ * is logged (a disabled rule returns the plan silently, to avoid a log line per stage):
+ * <ol>
+ *   <li>{@code hashJoin.enabled = false}: strategy 1;</li>
+ *   <li>not a single integral key, the stage writes files, a consumer relies on the join ordering: strategy 1;</li>
+ *   <li>no safe place for the union (mode {@code lifted}): strategy 1;</li>
+ *   <li>per split partition ({@link HashJoinPolicy}): split on both sides, the join type does not allow building the
+ *   whole side, {@code f x R > smallest piece}, the estimated hash table above {@code hashBuildMaxSize}: strategy 1
+ *   for the partition;</li>
+ *   <li>otherwise strategy 2 for the pieces of the partition;</li>
+ *   <li>the stage fails {@code ValidateRequirements} or loses its root ordering: the original plan.</li>
+ * </ol>
  * <p>
  * Limits:
  * <ul>
@@ -78,6 +102,9 @@ import java.util.function.Predicate;
  *   </ul>
  *   a partial aggregate between the join and the root drops the ordering, so the usual join-then-aggregate stage is
  *   rewritten;</li>
+ *   <li>the lift whitelist is narrow: a codegen node outside it over the join ({@code GenerateExec},
+ *   {@code SortExec}, a {@code BroadcastHashJoinExec} on the streamed side) leaves the join in strategy 1 in mode
+ *   {@code lifted};</li>
  *   <li>the required distribution of the final stage root is not checked: {@code ValidateRequirements.validate}
  *   runs without it, as in {@link RuntimeSkewJoin}; the union reports {@code UnknownPartitioning} like the original
  *   skew SMJ.</li>
@@ -113,7 +140,8 @@ public final class HybridSkewJoin extends PhysicalRule {
             }
             return plan;
         }
-        final SparkPlan rewritten = transformUp(plan, node -> rewrite(node, plan, settings));
+        final SparkPlan rewritten = settings.liftUnion() ? liftedRewrite(plan, settings)
+                : transformUp(plan, node -> unionOverJoin(node, plan, settings));
         if (rewritten.fastEquals(plan)) {
             return plan;
         }
@@ -166,7 +194,7 @@ public final class HybridSkewJoin extends PhysicalRule {
      */
     static boolean reliesOnJoinOrdering(final SparkPlan stage, final SortMergeJoinExec smj) {
         final Deque<SparkPlan> ancestors = new ArrayDeque<>();
-        if (smj.logicalLink().isEmpty() || !findPath(stage, smj, ancestors)) {
+        if (smj.logicalLink().isEmpty() || !UnionLift.findPath(stage, smj, ancestors)) {
             return true;
         }
         final LogicalPlan join = smj.logicalLink().get();
@@ -185,21 +213,6 @@ public final class HybridSkewJoin extends PhysicalRule {
         return false;
     }
 
-    /** Pushes the ancestors of {@code target} onto {@code path}, the nearest one first. */
-    private static boolean findPath(final SparkPlan node, final SparkPlan target, final Deque<SparkPlan> path) {
-        if (node == target) {
-            return true;
-        }
-        path.push(node);
-        for (final SparkPlan child : ScalaInterop.toJava(node.children())) {
-            if (findPath(child, target, path)) {
-                return true;
-            }
-        }
-        path.pop();
-        return false;
-    }
-
     /** @return {@code null} if {@code join} is not under {@code node}, else whether a {@code Sort} is above it */
     private static Boolean sortOnPath(final LogicalPlan node, final LogicalPlan join) {
         if (node == join) {
@@ -214,39 +227,112 @@ public final class HybridSkewJoin extends PhysicalRule {
         return null;
     }
 
+    /** Mode {@code join}: the union right over the join. */
+    private static SparkPlan unionOverJoin(final SparkPlan node, final SparkPlan stage, final SkewJoinConf settings) {
+        final SkewJoin join = SkewJoin.of(node);
+        if (join == null || !eligible(join, stage, settings)) {
+            return null;
+        }
+        final List<SparkPlan> branches = branches(join, settings);
+        return branches == null ? null : UnionLift.build(new UnionLift.Lift(List.of(), node, null), branches);
+    }
+
     /**
-     * @return the new subtree or {@code null} if the node is not a skew SMJ with pieces to move
+     * Mode {@code lifted}: every skew SMJ of the original stage in turn, the union above its {@link UnionLift} chain.
+     * {@link UnionLift#replace} keeps the references to the other joins, the checks of a join look at the original
+     * stage.
      */
-    private static SparkPlan rewrite(final SparkPlan node, final SparkPlan stage, final SkewJoinConf settings) {
-        if (!(node instanceof SortMergeJoinExec smj
-                && smj.isSkewJoin()
-                && smj.left() instanceof SortExec ls
-                && ls.child() instanceof AQEShuffleReadExec lr && lr.child() instanceof ShuffleQueryStageExec left
-                && smj.right() instanceof SortExec rs
-                && rs.child() instanceof AQEShuffleReadExec rr && rr.child() instanceof ShuffleQueryStageExec right
-                && left.mapStats().isDefined() && right.mapStats().isDefined()
-                && (lr.hasSkewedPartition() || rr.hasSkewedPartition()))) {
-            return null;
+    private static SparkPlan liftedRewrite(final SparkPlan stage, final SkewJoinConf settings) {
+        SparkPlan current = stage;
+        for (final SkewJoin join : skewJoins(stage)) {
+            if (!eligible(join, stage, settings)) {
+                continue;
+            }
+            final Optional<UnionLift.Lift> lift = UnionLift.find(current, join.smj());
+            if (lift.isEmpty()) {
+                continue;
+            }
+            if (!lift.get().safe()) {
+                settings.log("SMJ %s: union at %s would cut the codegen pipeline of %s, skipped",
+                        join.smj().joinType(), lift.get().top().nodeName(), lift.get().describeBlocker());
+                continue;
+            }
+            final List<SparkPlan> branches = branches(join, settings);
+            if (branches != null) {
+                current = UnionLift.replace(current, lift.get().top(), UnionLift.build(lift.get(), branches));
+            }
         }
-        final List<ShufflePartitionSpec> leftSpecs = ScalaInterop.toJava(lr.partitionSpecs());
-        final List<ShufflePartitionSpec> rightSpecs = ScalaInterop.toJava(rr.partitionSpecs());
-        if (leftSpecs.size() != rightSpecs.size()) {
-            return null;
+        return current;
+    }
+
+    private static List<SkewJoin> skewJoins(final SparkPlan stage) {
+        final List<SkewJoin> joins = new ArrayList<>();
+        final Deque<SparkPlan> stack = new ArrayDeque<>(List.of(stage));
+        while (!stack.isEmpty()) {
+            final SparkPlan node = stack.pop();
+            final SkewJoin join = SkewJoin.of(node);
+            if (join != null) {
+                joins.add(join);
+            }
+            ScalaInterop.toJava(node.children()).forEach(stack::push);
         }
+        return joins;
+    }
+
+    /**
+     * A skew SMJ with pieces among its tasks:
+     * {@code SortMergeJoin(skew, Sort(AQEShuffleRead(stage)), Sort(AQEShuffleRead(stage)))}.
+     */
+    private record SkewJoin(SortMergeJoinExec smj,
+                            SortExec leftSort, ShuffleQueryStageExec left, List<ShufflePartitionSpec> leftSpecs,
+                            SortExec rightSort, ShuffleQueryStageExec right, List<ShufflePartitionSpec> rightSpecs) {
+
+        /** @return the join or {@code null} if the node does not match */
+        static SkewJoin of(final SparkPlan node) {
+            if (!(node instanceof SortMergeJoinExec smj
+                    && smj.isSkewJoin()
+                    && smj.left() instanceof SortExec ls
+                    && ls.child() instanceof AQEShuffleReadExec lr && lr.child() instanceof ShuffleQueryStageExec left
+                    && smj.right() instanceof SortExec rs
+                    && rs.child() instanceof AQEShuffleReadExec rr && rr.child() instanceof ShuffleQueryStageExec right
+                    && left.mapStats().isDefined() && right.mapStats().isDefined()
+                    && (lr.hasSkewedPartition() || rr.hasSkewedPartition()))) {
+                return null;
+            }
+            final List<ShufflePartitionSpec> leftSpecs = ScalaInterop.toJava(lr.partitionSpecs());
+            final List<ShufflePartitionSpec> rightSpecs = ScalaInterop.toJava(rr.partitionSpecs());
+            if (leftSpecs.size() != rightSpecs.size()) {
+                return null;
+            }
+            return new SkewJoin(smj, ls, left, leftSpecs, rs, right, rightSpecs);
+        }
+    }
+
+    /** The checks of the join itself: key type and the consumers of its ordering. */
+    private static boolean eligible(final SkewJoin join, final SparkPlan stage, final SkewJoinConf settings) {
+        final SortMergeJoinExec smj = join.smj();
         if (!hasSingleIntegralKey(smj)) {
             settings.log("SMJ %s on %s: hash join needs a single integral key, skipped",
                     smj.joinType(), smj.leftKeys().mkString(", "));
-            return null;
+            return false;
         }
         if (reliesOnJoinOrdering(stage, smj)) {
             settings.log("SMJ %s: a consumer in the stage relies on the join ordering, skipped", smj.joinType());
-            return null;
+            return false;
         }
+        return true;
+    }
 
-        final HashJoinPolicy policy = new HashJoinPolicy(smj, left, right, settings);
-        final HybridBranches branches = HybridBranches.of(leftSpecs, rightSpecs, policy::useHash);
+    /**
+     * @return the joins of the branches (sort-merge, hash build right, hash build left; empty ones left out) or
+     *         {@code null} when no piece goes to the hash join
+     */
+    private static List<SparkPlan> branches(final SkewJoin join, final SkewJoinConf settings) {
+        final SortMergeJoinExec smj = join.smj();
+        final HashJoinPolicy policy = new HashJoinPolicy(smj, join.left(), join.right(), settings);
+        final HybridBranches branches = HybridBranches.of(join.leftSpecs(), join.rightSpecs(), policy::useHash);
         settings.log("SMJ %s, %d tasks: sort-merge %d, hash build right %d, hash build left %d",
-                smj.joinType(), leftSpecs.size(), branches.sortMerge().size(),
+                smj.joinType(), join.leftSpecs().size(), branches.sortMerge().size(),
                 branches.buildRight().size(), branches.buildLeft().size());
         if (!branches.hasHashJoin()) {
             return null;
@@ -254,15 +340,16 @@ public final class HybridSkewJoin extends PhysicalRule {
 
         final List<SparkPlan> children = new ArrayList<>();
         if (!branches.sortMerge().isEmpty()) {
-            children.add(sortMergeJoin(smj, ls, left, rs, right, branches.sortMerge()));
+            children.add(sortMergeJoin(smj, join.leftSort(), join.left(), join.rightSort(), join.right(),
+                    branches.sortMerge()));
         }
         if (!branches.buildRight().isEmpty()) {
-            children.add(hashJoin(smj, BuildRight$.MODULE$, left, right, branches.buildRight()));
+            children.add(hashJoin(smj, BuildRight$.MODULE$, join.left(), join.right(), branches.buildRight()));
         }
         if (!branches.buildLeft().isEmpty()) {
-            children.add(hashJoin(smj, BuildLeft$.MODULE$, left, right, branches.buildLeft()));
+            children.add(hashJoin(smj, BuildLeft$.MODULE$, join.left(), join.right(), branches.buildLeft()));
         }
-        return children.size() == 1 ? children.get(0) : new UnionExec(ScalaInterop.toScala(children));
+        return children;
     }
 
     private static boolean hasSingleIntegralKey(final SortMergeJoinExec smj) {

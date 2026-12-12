@@ -12,6 +12,8 @@ package com.vanmors.spark.extensions.extension.skew;
  *   <li>второе — самая большая задача: кусок перекошенной партиции плюс копия противоположной.</li>
  * </ul>
  * Пока {@code S + R ≤ W / C}, лучшее k = 1: партиция не тормозит стадию, резать незачем.
+ * Это нижняя граница: после склейки задач может стать больше C, и вторая волна задач продлит стадию; режим
+ * {@code costModel = waves} считает это симуляцией ({@link WaveSplitPolicy}, {@link WaveSchedule}).
  * Чистые функции без Spark, проверяются отдельно ({@code CostModelTest}).
  */
 public final class CostModel {
