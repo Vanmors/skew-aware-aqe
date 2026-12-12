@@ -14,8 +14,8 @@ import static org.apache.spark.sql.functions.countDistinct;
 import static org.apache.spark.sql.functions.sum;
 
 /**
- * Small Spark workload to profile, without the custom SQL extensions.
- * Runs locally so the driver and the executors share one JVM and one profile.
+ * Небольшая нагрузка Spark для профилирования, без собственных SQL-расширений.
+ * Запускается локально, чтобы драйвер и исполнители были в одной JVM и в одном профиле.
  */
 public class ProfilingJob {
     private static final long ROWS = 5_000_000;
@@ -24,7 +24,7 @@ public class ProfilingJob {
         SparkSession spark = SparkSession.builder()
                 .appName("profiling-job")
                 .master(System.getProperty("spark.master", "local[*]"))
-                // macOS hostname often resolves to an address the driver can't bind to
+                // имя хоста macOS часто разрешается в адрес, к которому драйвер не может привязаться
                 .config("spark.driver.host", "localhost")
                 .config("spark.ui.enabled", "false")
                 .config("spark.sql.shuffle.partitions", "8")
@@ -39,7 +39,7 @@ public class ProfilingJob {
                 "rand(42) * 100 AS amount");
         Dataset<Row> products = spark.range(1000).selectExpr("id AS product_id", "concat('product_', id) AS name");
 
-        // Codegen'd SQL: shuffle, hash aggregation, broadcast join, sort
+        // SQL с кодогенерацией: shuffle, hash-агрегация, broadcast join, сортировка
         Dataset<Row> top = sales.groupBy("product_id")
                 .agg(sum("amount").as("revenue"), avg("amount").as("avg_amount"),
                         count("*").as("orders"), countDistinct("user").as("buyers"))
@@ -47,7 +47,7 @@ public class ProfilingJob {
                 .orderBy(col("revenue").desc());
         top.show(5);
 
-        // Typed Dataset API: per-row object deserialization, Java lambdas and string allocations
+        // Типизированный Dataset API: десериализация объекта на каждую строку, Java-лямбды и выделение строк
         long matches = sales.select("user").as(Encoders.STRING())
                 .map((MapFunction<String, String>) user -> user.toUpperCase() + "#" + user.length(), Encoders.STRING())
                 .filter((FilterFunction<String>) user -> user.hashCode() % 7 == 0)

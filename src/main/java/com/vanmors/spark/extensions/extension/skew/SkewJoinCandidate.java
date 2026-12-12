@@ -21,21 +21,21 @@ import org.apache.spark.sql.execution.joins.SortMergeJoinExec;
  * @param leftSizes  размеры партиций shuffle левой стороны, байт
  * @param rightSizes размеры партиций shuffle правой стороны, байт
  */
-record SkewJoinCandidate(SortMergeJoinExec join,
-                         SortExec leftSort, ShuffleQueryStageExec left, long[] leftSizes,
-                         SortExec rightSort, ShuffleQueryStageExec right, long[] rightSizes,
-                         boolean canSplitLeft, boolean canSplitRight) {
+public record SkewJoinCandidate(SortMergeJoinExec join,
+                                SortExec leftSort, ShuffleQueryStageExec left, long[] leftSizes,
+                                SortExec rightSort, ShuffleQueryStageExec right, long[] rightSizes,
+                                boolean canSplitLeft, boolean canSplitRight) {
 
     /**
      * @return кандидат или {@code null}, если узел не подходит
      */
-    static SkewJoinCandidate of(final SparkPlan node) {
+    public static SkewJoinCandidate of(final SparkPlan node) {
         final SortMergeJoinExec smj = overReadyStages(node);
         return smj == null ? null : forStages(smj, stage(smj.left()), stage(smj.right()));
     }
 
     /** Join над готовыми стадиями, у которого тип join не позволяет резать ни одну сторону. */
-    static boolean unsplittableType(final SparkPlan node) {
+    public static boolean unsplittableType(final SparkPlan node) {
         final SortMergeJoinExec smj = overReadyStages(node);
         return smj != null && !canSplitLeft(smj.joinType()) && !canSplitRight(smj.joinType());
     }
@@ -46,8 +46,8 @@ record SkewJoinCandidate(SortMergeJoinExec join,
      *
      * @return кандидат или {@code null}, если тип join не позволяет резать или число партиций сторон разное
      */
-    static SkewJoinCandidate forStages(final SortMergeJoinExec smj,
-                                       final ShuffleQueryStageExec left, final ShuffleQueryStageExec right) {
+    public static SkewJoinCandidate forStages(final SortMergeJoinExec smj,
+                                              final ShuffleQueryStageExec left, final ShuffleQueryStageExec right) {
         final boolean splitLeft = canSplitLeft(smj.joinType());
         final boolean splitRight = canSplitRight(smj.joinType());
         final long[] leftSizes = left.mapStats().get().bytesByPartitionId();
@@ -79,7 +79,7 @@ record SkewJoinCandidate(SortMergeJoinExec join,
         return child instanceof SortExec sort ? sort : null;
     }
 
-    int numPartitions() {
+    public int numPartitions() {
         return leftSizes.length;
     }
 
@@ -91,12 +91,12 @@ record SkewJoinCandidate(SortMergeJoinExec join,
     }
 
     /** Левую сторону можно резать, если каждая её строка ищет пару независимо от остальных. */
-    static boolean canSplitLeft(final JoinType t) {
+    public static boolean canSplitLeft(final JoinType t) {
         return t == Inner$.MODULE$ || t == Cross$.MODULE$ || t == LeftSemi$.MODULE$
                 || t == LeftAnti$.MODULE$ || t == LeftOuter$.MODULE$;
     }
 
-    static boolean canSplitRight(final JoinType t) {
+    public static boolean canSplitRight(final JoinType t) {
         return t == Inner$.MODULE$ || t == Cross$.MODULE$ || t == RightOuter$.MODULE$;
     }
 }

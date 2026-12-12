@@ -5,9 +5,10 @@
 (тег `v4.1.3`) и собраны в конце разделов, в списках «Где проверить». Классы Spark, которые встречаются в тексте, коротко
 описаны в `docs/spark-classes.md`.
 
-Код: пакет `com.vanmors.spark.extensions.extension.skew`, классы `UnionLift`, `HybridSkewJoin` (фаза стадии правила
-выбора), `RuntimeSkewJoin` (prep-фаза), `WaveSplitPolicy`, `WaveSchedule`, `CoalescePrediction` (модель волн, подробно -
-`docs/strategy1-cost-model.md`, шаг 5). Материалы задачи (исследование, план, ревью, отчёты тестов и эксперимента) -
+Код: пакеты `com.vanmors.spark.extensions.extension.skew.hybrid` (`UnionLift`, `HybridSkewJoin` - фаза стадии правила
+выбора), `...skew.split` (`RuntimeSkewJoin` - prep-фаза; `WaveSplitPolicy`, `CoalescePrediction`) и `...skew.model`
+(`WaveSchedule`); модель волн подробно -
+`docs/strategy1-cost-model.md`, шаг 5. Материалы задачи (исследование, план, ревью, отчёты тестов и эксперимента) -
 `.claude/tasks/strategy-selection/`. Замеры - раздел 7 ниже и серия 6 в `docs/skew-join-measurements.md`.
 
 ---

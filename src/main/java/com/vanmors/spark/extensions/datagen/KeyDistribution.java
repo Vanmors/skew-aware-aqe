@@ -8,21 +8,21 @@ import java.util.Set;
 import java.util.SplittableRandom;
 
 /**
- * Distribution of join keys ({@code user_id}) in the fact table.
+ * Распределение ключей join ({@code user_id}) в таблице фактов.
  * <p>
- * Every distribution is defined over a finite key domain {@code [0, numKeys)}, where {@code numKeys} is the
- * size of the dimension table, so every generated key has a match in the dimension table.
+ * Каждое распределение задано на конечной области ключей {@code [0, numKeys)}, где {@code numKeys} - размер
+ * таблицы измерений, поэтому у каждого сгенерированного ключа есть пара в таблице измерений.
  * <p>
- * Supported laws:
+ * Поддерживаемые законы:
  * <ul>
- *     <li>{@link Uniform} - no skew;</li>
- *     <li>{@link Zipf} - Zipf's law, {@code P(rank = k) ~ k^-s}, s in [0.5, 2.0];</li>
- *     <li>{@link Pareto} - discretized Pareto, {@code key = floor(X) - 1}, {@code X ~ Pareto(x_m = 1, alpha)},
- *     alpha in [1.1, 3.0];</li>
- *     <li>{@link HotKeys} - controlled mode: 1..100 hot keys holding 5..95% of rows in total.</li>
+ *     <li>{@link Uniform} - без перекоса;</li>
+ *     <li>{@link Zipf} - закон Ципфа, {@code P(rank = k) ~ k^-s}, s в [0.5, 2.0];</li>
+ *     <li>{@link Pareto} - дискретизированный Парето, {@code key = floor(X) - 1}, {@code X ~ Pareto(x_m = 1, alpha)},
+ *     alpha в [1.1, 3.0];</li>
+ *     <li>{@link HotKeys} - управляемый режим: 1..100 горячих ключей, в сумме 5..95% строк.</li>
  * </ul>
- * For Zipf and Pareto the most frequent rank is mapped to a key id through {@link KeyPermutation}, so hot keys
- * are not clustered at the beginning of the id range.
+ * Для Ципфа и Парето самый частый ранг переводится в id ключа через {@link KeyPermutation}, чтобы горячие ключи
+ * не скапливались в начале диапазона id.
  */
 public sealed interface KeyDistribution extends Serializable
         permits KeyDistribution.Uniform, KeyDistribution.Zipf, KeyDistribution.Pareto, KeyDistribution.HotKeys {
@@ -37,22 +37,22 @@ public sealed interface KeyDistribution extends Serializable
     double HOT_FRACTION_MAX = 0.95;
 
     /**
-     * Creates a sampler for the key domain {@code [0, numKeys)}. Called once per partition on executors.
+     * Создаёт генератор для области ключей {@code [0, numKeys)}. Вызывается один раз на партицию на исполнителях.
      */
     KeySampler sampler(long numKeys, KeyPermutation permutation);
 
     /**
-     * Theoretical share of rows that belong to the {@code topK} most frequent keys.
+     * Теоретическая доля строк, которые приходятся на {@code topK} самых частых ключей.
      */
     double expectedTopShare(long numKeys, int topK);
 
     /**
-     * Short human-readable label, used in logs and result files (e.g. {@code zipf(s=1.20)}).
+     * Короткая понятная метка для журналов и файлов результатов (например, {@code zipf(s=1.20)}).
      */
     String label();
 
     /**
-     * Samples one key id; must use only the given random source to stay reproducible.
+     * Выбирает один id ключа; использует только переданный источник случайности, чтобы результат воспроизводился.
      */
     @FunctionalInterface
     interface KeySampler {
@@ -72,8 +72,8 @@ public sealed interface KeyDistribution extends Serializable
     }
 
     /**
-     * {@code numHotKeys} hot keys sharing {@code totalFraction} of rows equally; key ids are chosen through
-     * {@link KeyPermutation} from ranks {@code 0..numHotKeys-1}.
+     * {@code numHotKeys} горячих ключей поровну делят долю строк {@code totalFraction}; id ключей выбираются
+     * через {@link KeyPermutation} из рангов {@code 0..numHotKeys-1}.
      */
     static HotKeys hotKeys(final int numHotKeys, final double totalFraction) {
         final double[] fractions = new double[numHotKeys];
@@ -82,7 +82,7 @@ public sealed interface KeyDistribution extends Serializable
     }
 
     /**
-     * Hot keys with explicit ids and per-key fractions (e.g. the legacy {@code user_id = 42} setup).
+     * Горячие ключи с явными id и долей для каждого ключа (например, старая настройка {@code user_id = 42}).
      */
     static HotKeys hotKeys(final long[] hotKeyIds, final double[] fractions) {
         return new HotKeys(hotKeyIds.clone(), fractions);
@@ -134,7 +134,7 @@ public sealed interface KeyDistribution extends Serializable
         }
 
         /**
-         * H(n, s) = sum_{k=1..n} k^-s: exact for the first 10^6 terms, Euler-Maclaurin tail beyond that.
+         * H(n, s) = sum_{k=1..n} k^-s: точно для первых 10^6 слагаемых, дальше хвост по Эйлеру-Маклорену.
          */
         static double generalizedHarmonic(final long n, final double s) {
             final long exact = Math.min(n, 1_000_000L);
@@ -170,11 +170,11 @@ public sealed interface KeyDistribution extends Serializable
             final double invAlpha = 1.0 / alpha;
             return rnd -> {
                 while (true) {
-                    // X = (1 - U)^(-1/alpha) ~ Pareto(x_m = 1, alpha); 1 - U is in (0, 1]
+                    // X = (1 - U)^(-1/alpha) ~ Pareto(x_m = 1, alpha); 1 - U лежит в (0, 1]
                     final double x = Math.pow(1.0 - rnd.nextDouble(), -invAlpha);
                     final double rank = Math.floor(x) - 1;
-                    // Truncation to the key domain by rejection keeps the shape of the head intact;
-                    // the rejected mass is (numKeys + 1)^-alpha
+                    // Обрезка до области ключей отбраковкой сохраняет форму головы распределения;
+                    // отброшенная масса равна (numKeys + 1)^-alpha
                     if (rank < numKeys) {
                         return permutation.apply((long) rank);
                     }
@@ -184,7 +184,7 @@ public sealed interface KeyDistribution extends Serializable
 
         @Override
         public double expectedTopShare(final long numKeys, final int topK) {
-            // P(rank < k) = 1 - (k + 1)^-alpha, renormalized for truncation at numKeys
+            // P(rank < k) = 1 - (k + 1)^-alpha, перенормировано с учётом обрезки на numKeys
             final long k = Math.min(topK, numKeys);
             return (1 - Math.pow(k + 1, -alpha)) / (1 - Math.pow(numKeys + 1, -alpha));
         }
@@ -198,10 +198,10 @@ public sealed interface KeyDistribution extends Serializable
     // ------------------------------------------------------------------------------------------------------
 
     /**
-     * Controlled mode: row goes to hot key {@code i} with probability {@code fractions[i]}, otherwise to a cold
-     * key chosen uniformly among the non-hot keys.
+     * Управляемый режим: строка попадает в горячий ключ {@code i} с вероятностью {@code fractions[i]}, иначе - в
+     * холодный ключ, выбранный равномерно среди негорячих.
      *
-     * @param hotKeyIds explicit ids or {@code null} to take ranks {@code 0..k-1} through {@link KeyPermutation}
+     * @param hotKeyIds явные id или {@code null}, чтобы взять ранги {@code 0..k-1} через {@link KeyPermutation}
      */
     record HotKeys(long[] hotKeyIds, double[] fractions) implements KeyDistribution {
 
@@ -236,7 +236,7 @@ public sealed interface KeyDistribution extends Serializable
         }
 
         /**
-         * Actual hot key ids for the given key domain.
+         * Фактические id горячих ключей для данной области ключей.
          */
         public long[] resolveHotKeyIds(final long numKeys, final KeyPermutation permutation) {
             if (numKeys <= fractions.length) {
@@ -274,7 +274,7 @@ public sealed interface KeyDistribution extends Serializable
                         return ids[i];
                     }
                 }
-                // Cold key: uniform over non-hot keys (at most 100 hot keys, so rejection is cheap)
+                // Холодный ключ: равномерно среди негорячих (горячих не больше 100, поэтому отбраковка дешёвая)
                 long key;
                 do {
                     key = rnd.nextLong(numKeys);
@@ -322,7 +322,7 @@ public sealed interface KeyDistribution extends Serializable
     // ------------------------------------------------------------------------------------------------------
 
     private static void requireInRange(final String name, final double value, final double min, final double max) {
-        // Small epsilon: sums of fractions like 0.07 + 0.05 + ... are not exact in binary floating point
+        // Небольшой эпсилон: суммы долей вида 0.07 + 0.05 + ... неточны в двоичной плавающей точке
         if (Double.isNaN(value) || value < min - 1e-9 || value > max + 1e-9) {
             throw new IllegalArgumentException(String.format(Locale.ROOT,
                     "%s must be in [%s, %s], got %s", name, min, max, value));

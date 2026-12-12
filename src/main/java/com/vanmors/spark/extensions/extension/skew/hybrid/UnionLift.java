@@ -1,4 +1,4 @@
-package com.vanmors.spark.extensions.extension.skew;
+package com.vanmors.spark.extensions.extension.skew.hybrid;
 
 import com.vanmors.spark.extensions.api.ScalaInterop;
 import org.apache.spark.sql.catalyst.expressions.Expression;
@@ -19,30 +19,30 @@ import java.util.List;
 import java.util.Optional;
 
 /**
- * Where strategy 2 puts its {@code Union} in a stage: above the chain of nodes over the join that can be repeated in
- * every branch, so that the union does not cut the whole-stage codegen pipeline of the join.
+ * Куда стратегия 2 ставит свой {@code Union} в стадии: над цепочкой узлов над join, которые можно повторить в
+ * каждой ветке, чтобы union не разрывал конвейер whole-stage codegen этого join.
  * <p>
- * Under a fused consumer the join becomes the root of its codegen block, and every output row is copied into the
- * row buffer of the block ({@code needCopyResult}, {@code WholeStageCodegenExec.scala:802-811}). The union costs
- * nothing where rows leave the pipeline anyway: at the stage root (the exchange reads the root iterator) or under
- * a node without codegen such as {@code TakeOrderedAndProjectExec}.
+ * Под слитым (fused) потребителем join становится корнем своего блока codegen, и каждая выходная строка копируется
+ * в буфер строк блока ({@code needCopyResult}, {@code WholeStageCodegenExec.scala:802-811}). Union ничего не стоит
+ * там, где строки и так покидают конвейер: в корне стадии (exchange читает итератор корня) или под узлом без
+ * codegen, например {@code TakeOrderedAndProjectExec}.
  * <p>
- * A node is repeated in the branches when {@code X(Union(a, b)) = Union(X(a), X(b))}: it handles every partition on
- * its own, does not look at the partition index and requires no distribution or ordering of its input. Whitelist:
- * {@code ProjectExec}, {@code FilterExec}, a partial {@code HashAggregateExec} (the final aggregate merges any number
- * of partial buffers of a group). All expressions must be deterministic (a branch numbers its partitions from 0, so
- * {@code monotonically_increasing_id} would repeat) and free of subqueries. This is what
- * {@code PushProjectionThroughUnion} and {@code PushDownPredicates} do on the logical plan.
+ * Узел повторяется в ветках, когда {@code X(Union(a, b)) = Union(X(a), X(b))}: он обрабатывает каждую партицию
+ * отдельно, не смотрит на индекс партиции и не требует от входа распределения или порядка. Белый список:
+ * {@code ProjectExec}, {@code FilterExec}, частичный {@code HashAggregateExec} (финальная агрегация сливает любое
+ * число частичных буферов группы). Все выражения должны быть детерминированными (ветка нумерует свои партиции с 0,
+ * поэтому {@code monotonically_increasing_id} повторялся бы) и без подзапросов. То же самое делают
+ * {@code PushProjectionThroughUnion} и {@code PushDownPredicates} на логическом плане.
  */
-final class UnionLift {
+public final class UnionLift {
 
     private UnionLift() {
     }
 
     /**
-     * @param chain  repeated nodes from the join upwards, may be empty
-     * @param top    the node the union replaces: the top of the chain or the join itself
-     * @param parent the parent of {@code top}, {@code null} when {@code top} is the stage root
+     * @param chain  повторяемые узлы от join вверх, может быть пустой
+     * @param top    узел, который заменяет union: верх цепочки или сам join
+     * @param parent родитель {@code top}, {@code null}, когда {@code top} - корень стадии
      */
     record Lift(List<SparkPlan> chain, SparkPlan top, SparkPlan parent) {
 
@@ -50,7 +50,7 @@ final class UnionLift {
             chain = List.copyOf(chain);
         }
 
-        /** The union is at the stage root or under a node that is not fused with it. */
+        /** Union стоит в корне стадии или под узлом, который с ним не слит. */
         boolean safe() {
             return parent == null || !(parent instanceof CodegenSupport cs && cs.supportCodegen());
         }
@@ -61,7 +61,7 @@ final class UnionLift {
     }
 
     /**
-     * @return the lift of {@code join}, empty when the join is not in {@code stage}
+     * @return подъём для {@code join}, пусто, когда join нет в {@code stage}
      */
     static Optional<Lift> find(final SparkPlan stage, final SparkPlan join) {
         final Deque<SparkPlan> ancestors = new ArrayDeque<>();
@@ -78,9 +78,9 @@ final class UnionLift {
     }
 
     /**
-     * Repeats the chain over every branch.
+     * Повторяет цепочку над каждой веткой.
      *
-     * @return the union of the branches, or the only branch
+     * @return union веток или единственная ветка
      */
     static SparkPlan build(final Lift lift, final List<SparkPlan> branchJoins) {
         final List<SparkPlan> branches = new ArrayList<>();
@@ -97,8 +97,8 @@ final class UnionLift {
     }
 
     /**
-     * Replaces {@code target} (found by reference) and rebuilds only its ancestors. {@code transformUp} would copy
-     * nodes on the way and lose the references to other joins of the stage.
+     * Заменяет {@code target} (ищется по ссылке) и пересобирает только его предков. {@code transformUp} копировал бы
+     * узлы по пути и терял бы ссылки на другие join стадии.
      */
     static SparkPlan replace(final SparkPlan root, final SparkPlan target, final SparkPlan replacement) {
         if (root == target) {
@@ -115,8 +115,8 @@ final class UnionLift {
         return changed ? root.withNewChildren(ScalaInterop.toScala(newChildren)) : root;
     }
 
-    /** Pushes the ancestors of {@code target} onto {@code path}, the nearest one first. */
-    static boolean findPath(final SparkPlan node, final SparkPlan target, final Deque<SparkPlan> path) {
+    /** Кладёт предков {@code target} в {@code path}, ближайшего первым. */
+    public static boolean findPath(final SparkPlan node, final SparkPlan target, final Deque<SparkPlan> path) {
         if (node == target) {
             return true;
         }

@@ -1,7 +1,11 @@
-package com.vanmors.spark.extensions.extension.skew;
+package com.vanmors.spark.extensions.extension.skew.split;
 
 import com.vanmors.spark.extensions.api.ScalaInterop;
-import com.vanmors.spark.extensions.extension.skew.SplitPolicy.SplitDecision;
+import com.vanmors.spark.extensions.extension.skew.JoinReadSpecs;
+import com.vanmors.spark.extensions.extension.skew.Sizes;
+import com.vanmors.spark.extensions.extension.skew.SkewJoinCandidate;
+import com.vanmors.spark.extensions.extension.skew.SkewJoinConf;
+import com.vanmors.spark.extensions.extension.skew.split.SplitPolicy.SplitDecision;
 import org.apache.spark.sql.execution.CoalescedPartitionSpec$;
 import org.apache.spark.sql.execution.PartialReducerPartitionSpec;
 import org.apache.spark.sql.execution.ShufflePartitionSpec;
@@ -19,12 +23,12 @@ import java.util.function.IntFunction;
 /**
  * Спецификации партиций для чтения обеих сторон join ({@code AQEShuffleReadExec}).
  * <p>
- * Задача i стадии join читает {@code left.get(i)} и {@code right.get(i)}. Неразрезанная партиция —
- * {@code CoalescedPartitionSpec(p, p + 1)}; разрезанная — несколько {@code PartialReducerPartitionSpec}
+ * Задача i стадии join читает {@code left.get(i)} и {@code right.get(i)}. Неразрезанная партиция -
+ * {@code CoalescedPartitionSpec(p, p + 1)}; разрезанная - несколько {@code PartialReducerPartitionSpec}
  * (диапазоны map-выходов). Куски сторон соединяются декартовым произведением, как в
  * {@code OptimizeSkewedJoin}: если режется одна сторона на k кусков, вторая повторяется k раз.
  *
- * @param splitPartitions сколько партиций разрезано (0 — план менять не нужно)
+ * @param splitPartitions сколько партиций разрезано (0 - план менять не нужно)
  */
 record SkewedPartitionSpecs(List<ShufflePartitionSpec> left, List<ShufflePartitionSpec> right, int splitPartitions) {
 

@@ -21,7 +21,7 @@ public class Main {
         SparkSession spark = createSession();
 
         // Данные: 2 млн транзакций, ключи по закону Ципфа (s = 1.2), 2 млн пользователей.
-        // Самый частый ключ — ~19% строк, следующие — 8%, 5%, 3%...: на 6 ядрах это уже страгглер.
+        // Самый частый ключ - ~19% строк, следующие - 8%, 5%, 3%...: на 6 ядрах это уже страгглер.
         // Повтор горячих ключей в users (связь «многие-ко-многим»): .withDimension(DimensionDuplicates.of(10, 100))
         DataGenConfig config = new DataGenConfig(2_000_000, 2_000_000, KeyDistribution.zipf(1.2));
         SyntheticDataGenerator generator = new SyntheticDataGenerator(spark, config);
@@ -42,7 +42,7 @@ public class Main {
     }
 
     private static void showPlans(String title, Dataset<?> dataset) {
-        // Spark 4 splits the Dataset API and its implementation; the plans live in the classic one
+        // Spark 4 разделяет API Dataset и его реализацию; планы находятся в классической реализации
         QueryExecution execution = ((org.apache.spark.sql.classic.Dataset<?>) dataset).queryExecution();
         System.out.println("\n=== " + title);
         System.out.println("--- Optimized logical plan\n" + execution.optimizedPlan());
@@ -50,7 +50,7 @@ public class Main {
     }
 
     private static SparkSession createSession() throws Exception {
-        // Override with -Dspark.master=local[*] to run without the docker cluster
+        // Переопределяется через -Dspark.master=local[*], чтобы запустить без docker-кластера
         String master = System.getProperty("spark.master", "spark://localhost:7077");
 
         Path eventLogDir = Paths.get("spark-events").toAbsolutePath();
@@ -59,7 +59,7 @@ public class Main {
         SparkSession.Builder builder = SparkSession.builder()
                 .appName("extensions")
                 .master(master)
-                // Event logs are picked up by the history server (http://localhost:18080)
+                // Журналы событий подхватывает history server (http://localhost:18080)
                 .config("spark.eventLog.enabled", "true")
                 .config("spark.eventLog.dir", eventLogDir.toUri().toString())
                 .config("spark.sql.adaptive.enabled", "true")
@@ -70,24 +70,24 @@ public class Main {
                 // ↓ только для отладки на маленьких данных
                 .config("spark.sql.autoBroadcastJoinThreshold", "-1")                          // запретить broadcast, чтобы был SortMergeJoin
                 .config("spark.sql.adaptive.skewJoin.skewedPartitionThresholdInBytes", "1MB")  // вместо 256 МБ
-                .config("spark.sql.adaptive.advisoryPartitionSizeInBytes", "1MB");             // вместо 64 МБ — чтобы было на что резать
+                .config("spark.sql.adaptive.advisoryPartitionSizeInBytes", "1MB");             // вместо 64 МБ - чтобы было на что резать
 
         if (master.startsWith("spark://")) {
             builder
-                    // Executors in docker reach the driver on the host via host.docker.internal
+                    // Исполнители в docker обращаются к драйверу на хосте через host.docker.internal
                     .config("spark.driver.host", "host.docker.internal")
                     .config("spark.driver.bindAddress", "0.0.0.0")
                     .config("spark.driver.port", "7078")
                     .config("spark.driver.blockManager.port", "7079")
-                    // Ship compiled classes (lambdas, UDFs) to executors; built by `mvn package`
+                    // Отправить исполнителям скомпилированные классы (лямбды, UDF); собирается `mvn package`
                     .config("spark.jars", Paths.get("target/skew-aware-aqe-1.0-SNAPSHOT.jar").toAbsolutePath().toString())
-                    // Host can't reach executor block managers, so return task results via RPC
+                    // Хост не может достучаться до block manager исполнителей, поэтому результаты задач идут через RPC
                     .config("spark.task.maxDirectResultSize", "64m")
                     .config("spark.executor.cores", "3")    // по 4 ядра на исполнитель
                     .config("spark.executor.memory", "2g")  // 2 × (3 ГБ + ~0,4 ГБ overhead) ≈ 7 ГБ < 8 ГБ воркера
                     .config("spark.cores.max", "6");         // всего ядер на приложение
         } else {
-            // macOS hostname often resolves to an address the driver can't bind to
+            // имя хоста macOS часто разрешается в адрес, к которому драйвер не может привязаться
             builder.config("spark.driver.host", "localhost");
         }
         return builder.getOrCreate();

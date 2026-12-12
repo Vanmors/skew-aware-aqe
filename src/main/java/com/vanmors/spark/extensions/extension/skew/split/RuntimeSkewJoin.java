@@ -1,7 +1,9 @@
-package com.vanmors.spark.extensions.extension.skew;
+package com.vanmors.spark.extensions.extension.skew.split;
 
 import com.vanmors.spark.extensions.api.PhysicalRule;
 import com.vanmors.spark.extensions.api.ScalaInterop;
+import com.vanmors.spark.extensions.extension.skew.SkewJoinCandidate;
+import com.vanmors.spark.extensions.extension.skew.SkewJoinConf;
 import org.apache.spark.sql.SparkSession;
 import org.apache.spark.sql.execution.SortExec;
 import org.apache.spark.sql.execution.SparkPlan;
@@ -26,7 +28,7 @@ import org.apache.spark.sql.execution.joins.SortMergeJoinExec;
  * Настройки - {@link SkewJoinConf}. Join, уже помеченный {@code isSkewJoin} (например, штатным
  * {@code OptimizeSkewedJoin}), не трогается.
  * <p>
- * Prep-фаза правила выбора стратегии (фаза стадии - в {@link HybridSkewJoin}), каждое решение печатается:
+ * Prep-фаза правила выбора стратегии (фаза стадии - в {@code HybridSkewJoin}), каждое решение печатается:
  * <ol>
  *   <li>тип join не позволяет резать ни одну сторону - ничего;</li>
  *   <li>S &lt; {@code minPartitionSize} или S ≤ медиана × factor - ничего (не выброс, не печатается);</li>

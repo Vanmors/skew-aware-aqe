@@ -24,15 +24,15 @@ import static org.apache.spark.sql.functions.when;
 /**
  * Генератор синтетической нагрузки для соединения {@code transactions ⋈ users} по {@code user_id}.
  * <ul>
- *   <li>{@code transactions}: {@code transaction_id long, user_id long, amount long} — ключи распределены
- *   по {@link KeyDistribution} (Ципф, Парето, горячие ключи, равномерно); {@code amount} — сумма в копейках,
+ *   <li>{@code transactions}: {@code transaction_id long, user_id long, amount long} - ключи распределены
+ *   по {@link KeyDistribution} (Ципф, Парето, горячие ключи, равномерно); {@code amount} - сумма в копейках,
  *   0..99 999, целое число, чтобы контрольная сумма считалась точно.</li>
- *   <li>{@code users}: {@code user_id long, name string} — каждый ключ домена {@code [0, numUsers)} один раз,
- *   а горячие ключи из {@link DimensionDuplicates} — по {@code copies} раз.</li>
+ *   <li>{@code users}: {@code user_id long, name string} - каждый ключ домена {@code [0, numUsers)} один раз,
+ *   а горячие ключи из {@link DimensionDuplicates} - по {@code copies} раз.</li>
  * </ul>
  * Воспроизводимость: все случайные значения строки берутся из {@link SplittableRandom} с зерном
  * {@code mix(seed, transaction_id)}, поэтому данные зависят только от {@link DataGenConfig}, а не от числа
- * партиций, исполнителей или ядер — одинаковы в Docker и на облачном кластере.
+ * партиций, исполнителей или ядер - одинаковы в Docker и на облачном кластере.
  * <p>
  * Перенесено из DataSkewAnalysis ({@code com.vanmors.dataskew.datagen}) с двумя изменениями: целочисленный
  * {@code amount} и повтор горячих ключей в справочнике.

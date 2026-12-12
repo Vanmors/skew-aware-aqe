@@ -1,11 +1,12 @@
-package com.vanmors.spark.extensions.extension.skew;
+package com.vanmors.spark.extensions.extension.skew.model;
 
+import com.vanmors.spark.extensions.extension.skew.Sizes;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
 /**
- * Модель стратегии 1 без Spark. Размеры из замеров (skew-join-measurements.md): ключ 42 — 80% строк.
+ * Модель стратегии 1 без Spark. Размеры из замеров (skew-join-measurements.md): ключ 42 - 80% строк.
  */
 class CostModelTest {
 
@@ -19,7 +20,7 @@ class CostModelTest {
         // Execution: 6 ядер, доля ядра ≈ 4 МБ, партиция 8,2 МБ
         int k = CostModel.bestSplits(SKEWED, OPPOSITE, WORK, 6, 16);
 
-        // Verification: 3 куска по ~2,7 МБ — уже меньше доли ядра; Spark с advisory 1MB режет на 8
+        // Verification: 3 куска по ~2,7 МБ - уже меньше доли ядра; Spark с advisory 1MB режет на 8
         assertEquals(3, k);
     }
 
@@ -28,7 +29,7 @@ class CostModelTest {
         // Execution: 2 ядра, доля ядра ≈ 12 МБ больше партиции 8,2 МБ
         int k = CostModel.bestSplits(SKEWED, OPPOSITE, WORK, 2, 16);
 
-        // Verification: серия 1 замеров — на 2 ядрах разрезание не ускоряло стадию
+        // Verification: серия 1 замеров - на 2 ядрах разрезание не ускоряло стадию
         assertEquals(1, k);
     }
 
@@ -38,7 +39,7 @@ class CostModelTest {
         int heavyOpposite = CostModel.bestSplits(10_000_000_000L, 1_000_000_000L, 100_000_000_000L, 32, 1000);
         int lightOpposite = CostModel.bestSplits(10_000_000_000L, 1_000_000L, 100_000_000_000L, 32, 1000);
 
-        // Verification: Spark (кусок ≈ 450 МБ) дал бы ≈ 22 куска и +21 ГБ чтения; модель — 5 и 4
+        // Verification: Spark (кусок ≈ 450 МБ) дал бы ≈ 22 куска и +21 ГБ чтения; модель - 5 и 4
         assertEquals(5, heavyOpposite);
         assertEquals(4, lightOpposite);
     }

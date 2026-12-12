@@ -70,8 +70,8 @@ public record DataGenConfig(long numTransactions,
     /**
      * id {@code k} самых частых ключей таблицы фактов, от самого частого.
      * <p>
-     * Для Zipf, Pareto и равномерного распределения ранг {@code r} (0 — самый частый) переходит в id
-     * через {@link #keyPermutation()}, как и в сэмплерах. Для {@link KeyDistribution.HotKeys} — горячие ключи
+     * Для Zipf, Pareto и равномерного распределения ранг {@code r} (0 - самый частый) переходит в id
+     * через {@link #keyPermutation()}, как и в сэмплерах. Для {@link KeyDistribution.HotKeys} - горячие ключи
      * в порядке убывания доли; больше, чем горячих ключей, взять нельзя.
      */
     public long[] hottestKeyIds(final int k) {

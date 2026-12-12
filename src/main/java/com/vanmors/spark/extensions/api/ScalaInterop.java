@@ -11,16 +11,16 @@ import java.util.List;
 import java.util.function.Function;
 
 /**
- * Conversions between Java and the Scala types used by the Catalyst API.
+ * Преобразования между Java и типами Scala, которые использует API Catalyst.
  */
 public final class ScalaInterop {
     private ScalaInterop() {
     }
 
     /**
-     * Wraps a Java function into a Scala {@link PartialFunction}, the argument type of all Catalyst
-     * {@code transform*} methods. The function returns {@code null} where the partial function is not
-     * defined, i.e. the node must be left unchanged.
+     * Оборачивает Java-функцию в Scala {@link PartialFunction} - тип аргумента всех методов Catalyst
+     * {@code transform*}. Функция возвращает {@code null} там, где частичная функция не определена,
+     * то есть узел нужно оставить без изменений.
      */
     public static <T> PartialFunction<T, T> partial(Function<? super T, ? extends T> rewrite) {
         return new AbstractPartialFunction<>() {
@@ -29,7 +29,7 @@ public final class ScalaInterop {
                 return rewrite.apply(node) != null;
             }
 
-            // Catalyst calls applyOrElse(node, identity), so the rewrite runs once per node
+            // Catalyst вызывает applyOrElse(node, identity), поэтому замена выполняется один раз на узел
             @Override
             public <A1 extends T, B1> B1 applyOrElse(A1 node, Function1<A1, B1> fallback) {
                 T rewritten = rewrite.apply(node);

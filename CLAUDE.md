@@ -36,7 +36,13 @@ Running `Main` / `ProfilingJob` outside surefire requires the `--add-opens` JVM 
 - `com.vanmors.spark.extensions.extension`: `SkewExtensions` registers `RuntimeSkewJoin` and `PrintStatisticsAQE` as
   `queryStagePrepRule`s (`spark.vanmors.printStatistics=false` disables the latter) and `HybridSkewJoin` as a
   `queryStageOptimizerRule`; it is what `Main` passes as `spark.sql.extensions`.
-- `com.vanmors.spark.extensions.extension.skew`: runtime skew join rules (strategies 1 and 2).
+- `com.vanmors.spark.extensions.extension.skew`: runtime skew join rules (strategies 1 and 2), split into subpackages:
+  `skew` (shared, public: `SkewJoinConf`, `SkewJoinCandidate`, `JoinReadSpecs`, `Sizes`), `skew.split` (strategy 1,
+  prep phase: `RuntimeSkewJoin`, `SplitPolicy`, `CostSplitPolicy`, `WaveSplitPolicy`, `SparkSplitPolicy`,
+  `SkewedPartitionSpecs`, `CoalescePrediction`), `skew.hybrid` (strategy 2, stage phase: `HybridSkewJoin`,
+  `HashJoinPolicy`, `HybridBranches`, `SplitPartition`, `UnionLift`), `skew.model` (formulas without Spark, public:
+  `CostModel`, `WaveSchedule`, `HashBuildEstimate`). Only what crosses a package boundary is public (the two rules,
+  `UnionLift.findPath` for `CoalescePrediction`); strategy internals are package-private. Tests mirror the subpackages.
   `RuntimeSkewJoin` (rule: match -> decide -> build specs -> rewrite SMJ with `isSkewJoin=true` -> `ValidateRequirements`,
   revert on failure), `SkewJoinCandidate` (SMJ over two materialized `ShuffleQueryStageExec`), `SplitPolicy` with
   `CostSplitPolicy` (strategy 1, uses `CostModel`: k = argmin max((W + (k-1)R)/C, S/k + R), k = 1 means no split) and

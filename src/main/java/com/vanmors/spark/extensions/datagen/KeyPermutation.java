@@ -4,10 +4,10 @@ import java.io.Serializable;
 import java.util.SplittableRandom;
 
 /**
- * Seeded bijection of {@code [0, n)} onto itself: {@code id = (a * rank + b) mod n}, {@code gcd(a, n) = 1}.
+ * Биекция {@code [0, n)} на себя, заданная seed: {@code id = (a * rank + b) mod n}, {@code gcd(a, n) = 1}.
  * <p>
- * Maps frequency ranks of Zipf / Pareto / hot keys to key ids, so the hottest keys are spread over the id range
- * instead of being {@code 0, 1, 2, ...}. {@link #identity()} keeps {@code id = rank}.
+ * Переводит ранги частоты Ципфа / Парето / горячих ключей в id ключей, чтобы самые горячие ключи были разбросаны
+ * по диапазону id, а не шли как {@code 0, 1, 2, ...}. {@link #identity()} оставляет {@code id = rank}.
  */
 public final class KeyPermutation implements Serializable {
 
@@ -29,7 +29,7 @@ public final class KeyPermutation implements Serializable {
         if (n < 1) {
             throw new IllegalArgumentException("Domain size must be positive, got " + n);
         }
-        // Guard against overflow of a * rank (both < n) in apply()
+        // Защита от переполнения a * rank (оба < n) в apply()
         if (n > 3_000_000_000L) {
             throw new IllegalArgumentException("Domain size is too large for affine permutation: " + n);
         }

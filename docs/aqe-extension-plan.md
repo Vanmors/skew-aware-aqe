@@ -185,7 +185,7 @@ createSkewPartitionSpecs(shuffleId, reducerId, targetSize)
 
 C берётся из `defaultParallelism` (или из настройки расширения, чтобы его можно было менять в экспериментах). Шаг 4.6 и стратегию 1 удобно делать одним правилом с подменяемой функцией «порог и k»: сначала формула Spark (проверка D ≈ B), затем модель.
 
-**Реализовано** в `Extensions`: `extension/skew/RuntimeSkewJoin` (режим `cost` - стратегия 1, режим `spark` - повтор `OptimizeSkewedJoin` для проверки D ≈ B), тесты `CostModelTest` (модель) и `RuntimeSkewJoinTest` (локальная сессия), варианты D и E в `make bench`. Из почти равных T(k) (в пределах 1%) берётся меньшее k. На замерах серии 2 (80% на ключ, 6 ядер) модель даёт 3 куска вместо 8 у Spark, на 2 ядрах - не режет.
+**Реализовано** в `Extensions`: `extension/skew/split/RuntimeSkewJoin` (режим `cost` - стратегия 1, режим `spark` - повтор `OptimizeSkewedJoin` для проверки D ≈ B), тесты `CostModelTest` (модель) и `RuntimeSkewJoinTest` (локальная сессия), варианты D и E в `make bench`. Из почти равных T(k) (в пределах 1%) берётся меньшее k. На замерах серии 2 (80% на ключ, 6 ядер) модель даёт 3 куска вместо 8 у Spark, на 2 ядрах - не режет.
 
 #### Чего стратегия 1 не решает
 

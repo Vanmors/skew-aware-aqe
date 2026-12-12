@@ -1,6 +1,12 @@
-package com.vanmors.spark.extensions.extension.skew;
+package com.vanmors.spark.extensions.extension.skew.split;
 
-import com.vanmors.spark.extensions.extension.skew.CostSplitPolicy.Outlier;
+import com.vanmors.spark.extensions.extension.skew.JoinReadSpecs;
+import com.vanmors.spark.extensions.extension.skew.Sizes;
+import com.vanmors.spark.extensions.extension.skew.SkewJoinCandidate;
+import com.vanmors.spark.extensions.extension.skew.SkewJoinConf;
+import com.vanmors.spark.extensions.extension.skew.model.CostModel;
+import com.vanmors.spark.extensions.extension.skew.model.WaveSchedule;
+import com.vanmors.spark.extensions.extension.skew.split.CostSplitPolicy.Outlier;
 import org.apache.spark.sql.execution.ShufflePartitionSpec;
 
 import java.util.ArrayList;
@@ -10,29 +16,29 @@ import java.util.Locale;
 import java.util.Map;
 
 /**
- * Strategy 1 with the wave model ({@code costModel = waves}): the number of pieces minimizes the stage time of the
- * tasks Spark will actually run after coalescing, not the lower bound of {@link CostModel}.
+ * Стратегия 1 с моделью волн ({@code costModel = waves}): число кусков минимизирует время стадии из тех задач,
+ * которые Spark действительно запустит после склейки, а не нижнюю границу {@link CostModel}.
  * <p>
- * For every outlier (the same filter and side as {@link CostSplitPolicy}), greedily in partition order with the
- * decisions taken so far, and for every k from 1 to {@link #maxPieces}:
+ * Для каждого выброса (тот же отбор и та же сторона, что в {@link CostSplitPolicy}), жадно в порядке партиций с
+ * уже принятыми решениями и для каждого k от 1 до {@link #maxPieces}:
  * <ol>
- *   <li>pieces of target {@code ⌈S / k⌉} ({@code createSkewPartitionSpecs}); the same set of pieces as for a smaller
- *   k is skipped;</li>
- *   <li>the tasks after coalescing ({@link CoalescePrediction}) and their bytes;</li>
- *   <li>the stage time {@link WaveSchedule#makespan} on {@code cores} (C of the model).</li>
+ *   <li>куски с целевым размером {@code ⌈S / k⌉} ({@code createSkewPartitionSpecs}); тот же набор кусков, что и при
+ *   меньшем k, пропускается;</li>
+ *   <li>задачи после склейки ({@link CoalescePrediction}) и их байты;</li>
+ *   <li>время стадии {@link WaveSchedule#makespan} на {@code cores} (C модели).</li>
  * </ol>
- * The smallest k within {@code CostModel.TOLERANCE} of the best time is taken. Used only when the join is alone in
- * its coalesce group.
+ * Берётся наименьшее k в пределах {@code CostModel.TOLERANCE} от лучшего времени. Используется, только когда join
+ * один в своей группе склейки.
  * <p>
- * Cost on the driver, no Spark jobs: for each candidate k one {@code createSkewPartitionSpecs} pass over the map
- * tasks and one coalescing pass over the partitions and pieces, i.e. O(K x (partitions + map tasks)) per outlier,
- * where K is the number of candidates. Without a limit K would be the number of map tasks, which is quadratic in
- * them (about 10^8 steps per outlier for 10 000 map tasks and 10 000 partitions, repeated on every re-optimization),
- * so K is capped by {@link #maxPieces}.
+ * Цена на драйвере, без заданий Spark: для каждого кандидата k один проход {@code createSkewPartitionSpecs} по
+ * map-задачам и один проход склейки по партициям и кускам, то есть O(K x (партиции + map-задачи)) на выброс,
+ * где K - число кандидатов. Без ограничения K было бы числом map-задач, что квадратично по ним (около 10^8 шагов
+ * на выброс для 10 000 map-задач и 10 000 партиций, и так при каждой повторной оптимизации), поэтому K
+ * ограничено {@link #maxPieces}.
  */
 final class WaveSplitPolicy implements SplitPolicy {
 
-    /** Candidate pieces per core, see {@link #maxPieces}. */
+    /** Кандидатов в куски на ядро, см. {@link #maxPieces}. */
     private static final int PIECES_PER_CORE = 2;
 
     private final SkewJoinCandidate join;
@@ -69,20 +75,20 @@ final class WaveSplitPolicy implements SplitPolicy {
                 predictedTasks, notes.isEmpty() ? "" : "; " + String.join("; ", notes));
     }
 
-    /** Tasks of the join stage after coalescing with the decisions taken. */
+    /** Задачи стадии join после склейки с принятыми решениями. */
     int predictedTasks() {
         return predictedTasks;
     }
 
     /**
-     * The largest k evaluated: {@code min(map tasks, max(PIECES_PER_CORE x C, k of the bound model))}.
+     * Наибольшее проверяемое k: {@code min(map tasks, max(PIECES_PER_CORE x C, k of the bound model))}.
      * <p>
-     * Why {@code 2C} is enough: the stage time is at least {@code W / C} for any k and list scheduling finishes no
-     * later than {@code W / C + t_max} (Graham). With k = 2C the pieces of the outlier are at most {@code S / 2C}, so
-     * a larger k can win at most the largest task at k = 2C (a piece or an untouched task), while every extra piece
-     * reads the other side R once more and grows W. The k of the bound model is always evaluated, so the log line
-     * compares both models on a candidate that was actually simulated. This is a heuristic limit, not an exact
-     * optimum.
+     * Почему {@code 2C} достаточно: время стадии не меньше {@code W / C} при любом k, а списочное планирование
+     * заканчивает не позже {@code W / C + t_max} (Грэхем). При k = 2C куски выброса не больше {@code S / 2C}, поэтому
+     * большее k может выиграть не больше самой большой задачи при k = 2C (кусок или нетронутая задача), а каждый
+     * лишний кусок ещё раз читает другую сторону R и увеличивает W. k модели bound проверяется всегда, поэтому строка
+     * журнала сравнивает обе модели на кандидате, который действительно был просимулирован. Это эвристическое
+     * ограничение, а не точный оптимум.
      */
     private int maxPieces(final Outlier outlier) {
         return Math.min(outlier.mappers(), Math.max(PIECES_PER_CORE * bound.cores(), bound.boundSplits(outlier)));
@@ -133,7 +139,7 @@ final class WaveSplitPolicy implements SplitPolicy {
         }
     }
 
-    /** A candidate k: its pieces ({@code null} - whole partition), tasks after coalescing and the stage time. */
+    /** Кандидат k: его куски ({@code null} - целая партиция), задачи после склейки и время стадии. */
     private record Candidate(int k, List<ShufflePartitionSpec> pieces, int tasks, double time) {
     }
 }

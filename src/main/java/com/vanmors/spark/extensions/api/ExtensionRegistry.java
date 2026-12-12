@@ -19,11 +19,11 @@ import java.util.function.Consumer;
 import java.util.function.Function;
 
 /**
- * Java-friendly facade over {@link SparkSessionExtensions}.
+ * Удобный для Java фасад над {@link SparkSessionExtensions}.
  * <p>
- * Each builder receives the {@link SparkSession} the rule is built for and is called once per
- * session state, so rules may keep a reference to the session (e.g. to read its conf).
- * Methods are listed in the order the stages run in a query.
+ * Каждый builder получает {@link SparkSession}, для которой строится правило, и вызывается один раз на
+ * состояние сессии, поэтому правила могут хранить ссылку на сессию (например, чтобы читать её conf).
+ * Методы перечислены в том порядке, в котором этапы выполняются в запросе.
  */
 public final class ExtensionRegistry {
     private final SparkSessionExtensions extensions;
@@ -33,7 +33,7 @@ public final class ExtensionRegistry {
     }
 
     /**
-     * Registers a SQL function. The builder receives the (possibly unresolved) argument expressions.
+     * Регистрирует SQL-функцию. Builder получает выражения аргументов (возможно, ещё не разрешённые).
      */
     public ExtensionRegistry function(String name, String usage, Function<List<Expression>, Expression> builder) {
         ExpressionInfo info = new ExpressionInfo(builder.getClass().getName(), null, name, usage, "");
@@ -44,7 +44,7 @@ public final class ExtensionRegistry {
     }
 
     /**
-     * Analyzer rule, runs in the fixed-point resolution batch together with the built-in ones.
+     * Правило анализатора, выполняется в пакете разрешения до неподвижной точки вместе со встроенными.
      */
     public ExtensionRegistry resolutionRule(Function<SparkSession, Rule<LogicalPlan>> builder) {
         extensions.injectResolutionRule(builder::apply);
@@ -52,7 +52,7 @@ public final class ExtensionRegistry {
     }
 
     /**
-     * Analyzer rule, runs once after resolution finished.
+     * Правило анализатора, выполняется один раз после завершения разрешения.
      */
     public ExtensionRegistry postHocResolutionRule(Function<SparkSession, Rule<LogicalPlan>> builder) {
         extensions.injectPostHocResolutionRule(builder::apply);
@@ -60,7 +60,7 @@ public final class ExtensionRegistry {
     }
 
     /**
-     * Validation of the analyzed plan: throw to reject the query, return normally to accept it.
+     * Проверка проанализированного плана: исключение отклоняет запрос, обычный возврат принимает его.
      */
     public ExtensionRegistry checkRule(Function<SparkSession, Consumer<LogicalPlan>> builder) {
         extensions.injectCheckRule(session -> {
@@ -74,7 +74,7 @@ public final class ExtensionRegistry {
     }
 
     /**
-     * Optimizer rule, runs in the "User Provided Optimizers" fixed-point batch at the end of the optimizer.
+     * Правило оптимизатора, выполняется в пакете "User Provided Optimizers" до неподвижной точки в конце оптимизатора.
      */
     public ExtensionRegistry optimizerRule(Function<SparkSession, Rule<LogicalPlan>> builder) {
         extensions.injectOptimizerRule(builder::apply);
@@ -82,7 +82,7 @@ public final class ExtensionRegistry {
     }
 
     /**
-     * Optimizer rule that runs right before cost-based join reordering.
+     * Правило оптимизатора, которое выполняется непосредственно перед перестановкой join по стоимости (CBO).
      */
     public ExtensionRegistry preCboRule(Function<SparkSession, Rule<LogicalPlan>> builder) {
         extensions.injectPreCBORule(builder::apply);
@@ -90,7 +90,7 @@ public final class ExtensionRegistry {
     }
 
     /**
-     * Planner strategy, consulted before the built-in strategies.
+     * Стратегия планировщика, опрашивается раньше встроенных стратегий.
      */
     public ExtensionRegistry plannerStrategy(Function<SparkSession, SparkStrategy> builder) {
         extensions.injectPlannerStrategy(builder::apply);
@@ -98,9 +98,9 @@ public final class ExtensionRegistry {
     }
 
     /**
-     * Physical rule applied to every query, after {@code EnsureRequirements} and before whole-stage codegen.
-     * Registered as the pre-transition part of a {@link ColumnarRule}, which is the one physical
-     * injection point that also runs without adaptive query execution.
+     * Физическое правило для каждого запроса, после {@code EnsureRequirements} и до whole-stage codegen.
+     * Регистрируется как часть {@link ColumnarRule} до колоночных переходов (pre-transition): это единственная
+     * физическая точка внедрения, которая выполняется и без адаптивного выполнения запросов (AQE).
      */
     public ExtensionRegistry physicalRule(Function<SparkSession, Rule<SparkPlan>> builder) {
         extensions.injectColumnar(session -> {
@@ -116,8 +116,8 @@ public final class ExtensionRegistry {
     }
 
     /**
-     * Physical rule applied by adaptive query execution before each query stage is created.
-     * Runs only when AQE kicks in, i.e. the plan has an exchange or a subquery.
+     * Физическое правило, которое AQE применяет перед созданием каждой стадии запроса.
+     * Выполняется, только когда включается AQE, то есть в плане есть exchange или подзапрос.
      */
     public ExtensionRegistry queryStagePrepRule(Function<SparkSession, Rule<SparkPlan>> builder) {
         extensions.injectQueryStagePrepRule(builder::apply);
@@ -125,10 +125,10 @@ public final class ExtensionRegistry {
     }
 
     /**
-     * Physical rule applied by adaptive query execution to the subtree of one query stage when the stage is
-     * created, after the built-in AQE stage rules ({@code CoalesceShufflePartitions},
-     * {@code OptimizeShuffleWithLocalRead}). Spark does not validate its result: the rule must keep the
-     * distribution requirements itself.
+     * Физическое правило, которое AQE применяет к поддереву одной стадии запроса при её создании, после
+     * встроенных правил стадии AQE ({@code CoalesceShufflePartitions},
+     * {@code OptimizeShuffleWithLocalRead}). Spark не проверяет его результат: правило само должно соблюдать
+     * требования к распределению.
      */
     public ExtensionRegistry queryStageOptimizerRule(Function<SparkSession, Rule<SparkPlan>> builder) {
         extensions.injectQueryStageOptimizerRule(builder::apply);
@@ -136,7 +136,7 @@ public final class ExtensionRegistry {
     }
 
     /**
-     * Escape hatch for injection points not covered above (parser, table functions, ...).
+     * Запасной выход для точек внедрения, не покрытых выше (парсер, табличные функции, ...).
      */
     public SparkSessionExtensions raw() {
         return extensions;

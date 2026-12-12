@@ -1,5 +1,6 @@
-package com.vanmors.spark.extensions.extension.skew;
+package com.vanmors.spark.extensions.extension.skew.hybrid;
 
+import com.vanmors.spark.extensions.extension.skew.JoinReadSpecs;
 import org.apache.spark.sql.execution.CoalescedPartitionSpec;
 import org.apache.spark.sql.execution.PartialReducerPartitionSpec;
 import org.apache.spark.sql.execution.ShufflePartitionSpec;
@@ -13,17 +14,17 @@ import java.util.Set;
 import java.util.function.Predicate;
 
 /**
- * Tasks of a skew sort-merge join distributed between the branches of {@link HybridSkewJoin}.
+ * Задачи skew sort-merge join, распределённые по веткам {@link HybridSkewJoin}.
  * <p>
- * Task {@code p} of the join reads {@code left[p]} and {@code right[p]}. It is a piece of the split partition
- * {@code j} when one side reads {@code PartialReducerPartitionSpec(j, ...)} and the other the whole partition
- * {@code CoalescedPartitionSpec(j, j + 1)}. Pieces of an accepted partition go to a hash join that builds the
- * whole side; everything else, including partitions split on both sides, stays in the sort-merge join.
- * The order of tasks inside each branch is kept.
+ * Задача {@code p} join читает {@code left[p]} и {@code right[p]}. Она - кусок разрезанной партиции {@code j},
+ * когда одна сторона читает {@code PartialReducerPartitionSpec(j, ...)}, а другая - всю партицию
+ * {@code CoalescedPartitionSpec(j, j + 1)}. Куски принятой партиции уходят в hash join, который строит таблицу
+ * по целой стороне; всё остальное, включая партиции, разрезанные с обеих сторон, остаётся в sort-merge join.
+ * Порядок задач внутри каждой ветки сохраняется.
  *
- * @param sortMerge  tasks of the sort-merge join
- * @param buildRight pieces of partitions split on the left, the right side is built
- * @param buildLeft  pieces of partitions split on the right, the left side is built
+ * @param sortMerge  задачи sort-merge join
+ * @param buildRight куски партиций, разрезанных слева, таблица строится по правой стороне
+ * @param buildLeft  куски партиций, разрезанных справа, таблица строится по левой стороне
  */
 record HybridBranches(JoinReadSpecs sortMerge, JoinReadSpecs buildRight, JoinReadSpecs buildLeft) {
 
@@ -32,8 +33,8 @@ record HybridBranches(JoinReadSpecs sortMerge, JoinReadSpecs buildRight, JoinRea
     }
 
     /**
-     * @param useHash decides once per split partition whether its pieces go to the hash join; a partition split
-     *                on both sides stays in the sort-merge join whatever it answers
+     * @param useHash решает один раз на разрезанную партицию, уходят ли её куски в hash join; партиция,
+     *                разрезанная с обеих сторон, остаётся в sort-merge join при любом ответе
      */
     static HybridBranches of(final List<ShufflePartitionSpec> left, final List<ShufflePartitionSpec> right,
                              final Predicate<SplitPartition> useHash) {
@@ -64,8 +65,8 @@ record HybridBranches(JoinReadSpecs sortMerge, JoinReadSpecs buildRight, JoinRea
     }
 
     /**
-     * @return the task as a one-piece {@link SplitPartition} (the piece size taken from the left side when both
-     *         are pieces), or {@code null} when both sides read the whole partition
+     * @return задача как {@link SplitPartition} из одного куска (размер куска берётся с левой стороны, когда
+     *         обе стороны - куски) или {@code null}, когда обе стороны читают партицию целиком
      */
     private static SplitPartition pieceOf(final ShufflePartitionSpec l, final ShufflePartitionSpec r) {
         if (l instanceof PartialReducerPartitionSpec pl) {
@@ -77,7 +78,7 @@ record HybridBranches(JoinReadSpecs sortMerge, JoinReadSpecs buildRight, JoinRea
         return null;
     }
 
-    /** Task specs of one branch while they are distributed. */
+    /** Спецификации задач одной ветки, пока они распределяются. */
     private static final class Collector {
         private final List<ShufflePartitionSpec> left = new ArrayList<>();
         private final List<ShufflePartitionSpec> right = new ArrayList<>();

@@ -1,4 +1,4 @@
-package com.vanmors.spark.extensions.extension.skew;
+package com.vanmors.spark.extensions.extension.skew.model;
 
 import org.junit.jupiter.api.Test;
 
@@ -7,9 +7,9 @@ import java.util.Arrays;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
 /**
- * {@link WaveSchedule} on the numbers of the 10.12 hot key run, task costs in KiB: four coalesced groups
- * g1 = g2 = 4.41, g3 = 3.07, g4 = 3.78 MiB and the pieces of the hot partition (10.5 MiB / k + 53.9 KiB) between g3
- * and g4, on C = 6 cores.
+ * {@link WaveSchedule} на числах прогона с горячим ключом от 10.12, стоимости задач в KiB: четыре склеенные группы
+ * g1 = g2 = 4.41, g3 = 3.07, g4 = 3.78 MiB и куски горячей партиции (10.5 MiB / k + 53.9 KiB) между g3
+ * и g4, на C = 6 ядрах.
  */
 class WaveScheduleTest {
 
@@ -18,7 +18,7 @@ class WaveScheduleTest {
 
     @Test
     void makespan_whenSevenTasksOnSixCores_secondWaveExtendsStage() {
-        // Execution: k = 3, g4 waits for the core of g3
+        // Execution: k = 3, g4 ждёт ядро g3
         double makespan = WaveSchedule.makespan(tasks(3), CORES);
 
         // Verification
@@ -27,7 +27,7 @@ class WaveScheduleTest {
 
     @Test
     void makespan_whenTasksFitCores_equalsLargestTask() {
-        // Execution: k = 2, six tasks on six cores
+        // Execution: k = 2, шесть задач на шести ядрах
         double makespan = WaveSchedule.makespan(tasks(2), CORES);
 
         // Verification
@@ -53,7 +53,7 @@ class WaveScheduleTest {
         assertEquals(Arrays.stream(costs).sum(), makespan, 0);
     }
 
-    /** Tasks in launch order: g1 g2 g3, k pieces, g4. */
+    /** Задачи в порядке запуска: g1 g2 g3, k кусков, g4. */
     private static long[] tasks(int k) {
         long piece = Math.round((10.5 / k) * MIB + 53.9);
         long[] costs = new long[4 + k];

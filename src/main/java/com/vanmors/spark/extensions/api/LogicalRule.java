@@ -7,40 +7,40 @@ import org.apache.spark.sql.catalyst.rules.Rule;
 import java.util.function.Function;
 
 /**
- * Base class for logical plan rules (analyzer, optimizer, pre-CBO).
+ * Базовый класс правил логического плана (анализатор, оптимизатор, pre-CBO).
  * <p>
- * Subclasses override {@link #apply(LogicalPlan)} and use the helpers below. In every helper the
- * rewrite function returns the replacement node, or {@code null} to keep the node unchanged.
+ * Наследники переопределяют {@link #apply(LogicalPlan)} и пользуются методами ниже. Во всех методах
+ * функция замены возвращает новый узел или {@code null}, чтобы оставить узел без изменений.
  * <p>
- * Optimizer rules run in a fixed-point batch, so a rule must be idempotent: applied to its own
- * output it must return an equal plan, otherwise the batch spins until its iteration limit.
+ * Правила оптимизатора выполняются в пакете до неподвижной точки, поэтому правило должно быть идемпотентным:
+ * на собственном результате оно должно вернуть равный план, иначе пакет крутится до предела итераций.
  */
 public abstract class LogicalRule extends Rule<LogicalPlan> {
 
     /**
-     * Rewrites plan nodes bottom-up: children first, then the parent.
+     * Переписывает узлы плана снизу вверх: сначала дети, потом родитель.
      */
     protected static LogicalPlan transformUp(LogicalPlan plan, Function<LogicalPlan, LogicalPlan> rewrite) {
         return plan.transformUp(ScalaInterop.partial(rewrite));
     }
 
     /**
-     * Rewrites plan nodes top-down: the parent first, then the children of the result.
+     * Переписывает узлы плана сверху вниз: сначала родитель, потом дети результата.
      */
     protected static LogicalPlan transformDown(LogicalPlan plan, Function<LogicalPlan, LogicalPlan> rewrite) {
         return plan.transformDown(ScalaInterop.partial(rewrite));
     }
 
     /**
-     * Rewrites expressions of every node in the plan (top-down inside each expression tree).
+     * Переписывает выражения каждого узла плана (сверху вниз внутри каждого дерева выражений).
      */
     protected static LogicalPlan transformAllExpressions(LogicalPlan plan, Function<Expression, Expression> rewrite) {
         return plan.transformAllExpressions(ScalaInterop.partial(rewrite));
     }
 
     /**
-     * Analyzer-safe variant of {@link #transformUp}: skips subtrees that are already analyzed.
-     * Use it in resolution rules.
+     * Безопасный для анализатора вариант {@link #transformUp}: пропускает уже проанализированные поддеревья.
+     * Для правил разрешения (resolution).
      */
     protected static LogicalPlan resolveOperatorsUp(LogicalPlan plan, Function<LogicalPlan, LogicalPlan> rewrite) {
         return plan.resolveOperatorsUp(ScalaInterop.partial(rewrite));

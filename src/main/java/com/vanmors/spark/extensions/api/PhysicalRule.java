@@ -7,13 +7,13 @@ import org.apache.spark.sql.execution.SparkPlan;
 import java.util.function.Function;
 
 /**
- * Base class for physical plan rules ({@code Rule<SparkPlan>}).
+ * Базовый класс правил физического плана ({@code Rule<SparkPlan>}).
  * <p>
- * Subclasses override {@link #apply(SparkPlan)} and use the helpers below. The rewrite function
- * returns the replacement node, or {@code null} to keep the node unchanged.
+ * Наследники переопределяют {@link #apply(SparkPlan)} и пользуются методами ниже. Функция замены
+ * возвращает новый узел или {@code null}, чтобы оставить узел без изменений.
  * <p>
- * Physical rules run once, after exchanges and sorts were inserted, so a rewrite must keep the
- * node's {@code output}, and must not weaken its {@code outputPartitioning}/{@code outputOrdering}.
+ * Физические правила выполняются один раз, после вставки exchange и sort, поэтому замена должна сохранить
+ * {@code output} узла и не ослаблять его {@code outputPartitioning}/{@code outputOrdering}.
  */
 public abstract class PhysicalRule extends Rule<SparkPlan> {
 

@@ -6,13 +6,13 @@ import java.util.Locale;
 /**
  * Размеры партиций: медиана как в Spark и вывод для журнала.
  */
-final class Sizes {
+public final class Sizes {
 
     private Sizes() {
     }
 
     /** Медиана как {@code Utils.median} в Spark: по всем партициям, включая пустые, не меньше 1. */
-    static long median(final long[] sizes) {
+    public static long median(final long[] sizes) {
         final long[] sorted = sizes.clone();
         Arrays.sort(sorted);
         final int n = sorted.length;
@@ -20,7 +20,7 @@ final class Sizes {
         return Math.max(m, 1);
     }
 
-    static String format(final long bytes) {
+    public static String format(final long bytes) {
         if (bytes >= 1L << 20) {
             return String.format(Locale.ROOT, "%.1f MiB", bytes / 1048576.0);
         }

@@ -4,13 +4,13 @@ import java.io.Serializable;
 import java.util.SplittableRandom;
 
 /**
- * Exact Zipf sampler over ranks {@code 1..n} with {@code P(k) ~ k^-s}, O(1) expected time and memory.
+ * Точный генератор Ципфа по рангам {@code 1..n} с {@code P(k) ~ k^-s}, ожидаемые время и память O(1).
  * <p>
- * Rejection-inversion method: W. Hörmann, G. Derflinger, "Rejection-inversion to generate variates from
- * monotone discrete distributions", ACM TOMACS 6(3), 1996. The implementation follows
- * {@code org.apache.commons.math3.distribution.ZipfDistribution.ZipfRejectionInversionSampler}, generalized
- * to {@code long} domains. Valid for any {@code s > 0}, including {@code s = 1} (helper functions avoid the
- * {@code 1 / (1 - s)} singularity).
+ * Метод rejection-inversion: W. Hörmann, G. Derflinger, "Rejection-inversion to generate variates from
+ * monotone discrete distributions", ACM TOMACS 6(3), 1996. Реализация повторяет
+ * {@code org.apache.commons.math3.distribution.ZipfDistribution.ZipfRejectionInversionSampler}, обобщённый
+ * на области {@code long}. Верен для любого {@code s > 0}, включая {@code s = 1} (вспомогательные функции
+ * обходят особенность {@code 1 / (1 - s)}).
  */
 public final class ZipfRejectionInversionSampler implements Serializable {
 
@@ -35,7 +35,7 @@ public final class ZipfRejectionInversionSampler implements Serializable {
     }
 
     /**
-     * @return rank in {@code [1, n]}
+     * @return ранг в {@code [1, n]}
      */
     public long sample(final SplittableRandom rnd) {
         while (true) {
@@ -53,7 +53,7 @@ public final class ZipfRejectionInversionSampler implements Serializable {
         }
     }
 
-    /** {@code H(x) = (x^(1-s) - 1) / (1 - s)}, or {@code log(x)} for {@code s = 1}. */
+    /** {@code H(x) = (x^(1-s) - 1) / (1 - s)} или {@code log(x)} при {@code s = 1}. */
     private double hIntegral(final double x) {
         final double logX = Math.log(x);
         return helper2((1.0 - s) * logX) * logX;
@@ -67,13 +67,13 @@ public final class ZipfRejectionInversionSampler implements Serializable {
     private double hIntegralInverse(final double x) {
         double t = x * (1.0 - s);
         if (t < -1.0) {
-            // Limit value to the range [-1, +inf); t can be < -1 only because of rounding errors
+            // Ограничить значение диапазоном [-1, +inf); t < -1 возможно только из-за ошибок округления
             t = -1.0;
         }
         return Math.exp(helper1(t) * x);
     }
 
-    /** {@code log1p(x) / x}, stable near 0. */
+    /** {@code log1p(x) / x}, устойчиво около 0. */
     private static double helper1(final double x) {
         if (Math.abs(x) > 1e-8) {
             return Math.log1p(x) / x;
@@ -81,7 +81,7 @@ public final class ZipfRejectionInversionSampler implements Serializable {
         return 1.0 - x * (0.5 - x * (1.0 / 3.0 - 0.25 * x));
     }
 
-    /** {@code expm1(x) / x}, stable near 0. */
+    /** {@code expm1(x) / x}, устойчиво около 0. */
     private static double helper2(final double x) {
         if (Math.abs(x) > 1e-8) {
             return Math.expm1(x) / x;

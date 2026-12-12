@@ -2,7 +2,7 @@
 
 Заготовка раздела главы 3. Описывает модель времени стадии join `T(k)`, по которой стратегия 1 решает, резать ли
 перекошенную партицию и на сколько кусков. Код: `CostModel` (формула), `CostSplitPolicy` (применение к партициям),
-пакет `com.vanmors.spark.extensions.extension.skew`. Шаг 5 (добавлен 12.12.2026) - модель с волнами задач (`WaveSplitPolicy`,
+пакеты `com.vanmors.spark.extensions.extension.skew.model` (формулы) и `...skew.split` (правило стратегии 1). Шаг 5 (добавлен 12.12.2026) - модель с волнами задач (`WaveSplitPolicy`,
 `WaveSchedule`, `CoalescePrediction`, настройка `spark.vanmors.skewJoin.costModel = waves`); где она стоит в правиле выбора
 стратегии - `docs/strategy-selection.md`.
 

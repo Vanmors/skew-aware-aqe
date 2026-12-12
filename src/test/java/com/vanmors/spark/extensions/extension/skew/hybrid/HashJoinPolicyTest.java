@@ -1,4 +1,4 @@
-package com.vanmors.spark.extensions.extension.skew;
+package com.vanmors.spark.extensions.extension.skew.hybrid;
 
 import org.apache.spark.sql.catalyst.plans.FullOuter$;
 import org.apache.spark.sql.catalyst.plans.Inner$;
@@ -13,7 +13,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Join type rules and statistics-free decisions of {@link HashJoinPolicy}, without a Spark session.
+ * Правила по типу join и решения {@link HashJoinPolicy} без статистики, без сессии Spark.
  */
 class HashJoinPolicyTest {
 
@@ -27,7 +27,7 @@ class HashJoinPolicyTest {
 
     @Test
     void canHashPieces_whenOuterSideWouldBeBuiltAgainstPieces_rejects() {
-        // Verification: the right side of a left outer join and the left side of a right outer join are never split
+        // Verification: правая сторона left outer join и левая сторона right outer join никогда не режутся
         assertFalse(HashJoinPolicy.canHashPieces(LeftOuter$.MODULE$, false));
         assertFalse(HashJoinPolicy.canHashPieces(RightOuter$.MODULE$, true));
         assertFalse(HashJoinPolicy.canHashPieces(FullOuter$.MODULE$, true));

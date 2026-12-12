@@ -8,16 +8,16 @@ import scala.collection.immutable.Seq;
 import java.util.List;
 
 /**
- * Base class for planner strategies: turns one logical node into physical alternatives.
+ * Базовый класс стратегий планировщика: превращает один логический узел в физические варианты.
  * <p>
- * Extension strategies are consulted before the built-in ones. The planner takes the first
- * strategy that returns a non-empty list, so return an empty list for nodes you don't handle.
- * Children you don't plan yourself are delegated back to the planner with {@link #planLater}.
+ * Стратегии расширений опрашиваются раньше встроенных. Планировщик берёт первую стратегию,
+ * вернувшую непустой список, поэтому для узлов, которые стратегия не обрабатывает, нужно вернуть пустой список.
+ * Детей, которых стратегия не планирует сама, она отдаёт обратно планировщику через {@link #planLater}.
  */
 public abstract class JavaStrategy extends SparkStrategy {
 
     /**
-     * @return physical plans for {@code plan}, or an empty list if this strategy doesn't handle it
+     * @return физические планы для {@code plan} или пустой список, если стратегия его не обрабатывает
      */
     protected abstract List<SparkPlan> planNode(LogicalPlan plan);
 

@@ -5,10 +5,10 @@ import org.apache.spark.sql.SparkSessionExtensionsProvider;
 import scala.runtime.BoxedUnit;
 
 /**
- * Base class for extensions registered via {@code spark.sql.extensions=<class name>}
- * (comma-separated for several). Spark instantiates the class with its no-arg constructor
- * and calls it once per session state. Implementing {@link SparkSessionExtensionsProvider} also
- * allows registration via {@code META-INF/services/org.apache.spark.sql.SparkSessionExtensionsProvider}.
+ * Базовый класс расширений, которые подключаются через {@code spark.sql.extensions=<class name>}
+ * (несколько - через запятую). Spark создаёт экземпляр конструктором без аргументов
+ * и вызывает его один раз на каждое состояние сессии. Благодаря {@link SparkSessionExtensionsProvider}
+ * класс можно подключить и через {@code META-INF/services/org.apache.spark.sql.SparkSessionExtensionsProvider}.
  */
 public abstract class JavaExtensions implements SparkSessionExtensionsProvider {
 

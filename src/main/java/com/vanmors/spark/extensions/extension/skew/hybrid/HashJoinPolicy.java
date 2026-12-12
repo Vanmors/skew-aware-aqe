@@ -1,5 +1,9 @@
-package com.vanmors.spark.extensions.extension.skew;
+package com.vanmors.spark.extensions.extension.skew.hybrid;
 
+import com.vanmors.spark.extensions.extension.skew.Sizes;
+import com.vanmors.spark.extensions.extension.skew.SkewJoinCandidate;
+import com.vanmors.spark.extensions.extension.skew.SkewJoinConf;
+import com.vanmors.spark.extensions.extension.skew.model.HashBuildEstimate;
 import org.apache.spark.sql.catalyst.plans.ExistenceJoin;
 import org.apache.spark.sql.catalyst.plans.FullOuter$;
 import org.apache.spark.sql.catalyst.plans.InnerLike;
@@ -18,17 +22,17 @@ import java.util.Locale;
 import java.util.Optional;
 
 /**
- * Strategy 2, the counterpart of {@link CostSplitPolicy}: for one skew SMJ and the statistics of its stages, decides
- * per split partition whether its pieces are joined by a shuffled hash join that builds the whole side, or stay in
- * the sort-merge join. A partition goes to the hash join when:
+ * Стратегия 2, аналог {@code CostSplitPolicy}: для одного skew SMJ и статистики его стадий решает по каждой
+ * разрезанной партиции, соединяются ли её куски shuffled hash join, который строит таблицу по целой стороне, или
+ * остаются в sort-merge join. Партиция уходит в hash join, когда:
  * <ul>
- *   <li>only one side is split (a cartesian product of pieces has no small side to build);</li>
- *   <li>the join type allows splitting the streamed side and building the whole side ({@link #canHashPieces});</li>
- *   <li>{@code shuffledHashJoinFactor * R <= smallest piece}, as {@code muchSmaller} in Spark planning;</li>
- *   <li>the estimated peak of the hash table ({@link HashBuildEstimate}) fits {@code hashBuildMaxSize}:
- *   the table cannot spill.</li>
+ *   <li>разрезана только одна сторона (у декартова произведения кусков нет маленькой стороны для таблицы);</li>
+ *   <li>тип join позволяет резать потоковую сторону и строить таблицу по целой стороне ({@link #canHashPieces});</li>
+ *   <li>{@code shuffledHashJoinFactor * R <= наименьший кусок}, как {@code muchSmaller} в планировании Spark;</li>
+ *   <li>оценка пика хеш-таблицы ({@link HashBuildEstimate}) укладывается в {@code hashBuildMaxSize}:
+ *   таблица не умеет сбрасываться на диск (spill).</li>
  * </ul>
- * Every decision is logged with its reason.
+ * Каждое решение печатается в журнал с причиной.
  */
 final class HashJoinPolicy {
 
@@ -53,7 +57,7 @@ final class HashJoinPolicy {
         this.rightTotal = Arrays.stream(rightSizes).sum();
     }
 
-    /** Decides and logs the decision; the side that is not split is built. */
+    /** Принимает решение и печатает его; таблица строится по неразрезанной стороне. */
     boolean useHash(final SplitPartition partition) {
         final Decision decision = decide(partition);
         settings.log("%s", decision.logLine());
@@ -91,9 +95,9 @@ final class HashJoinPolicy {
     }
 
     /**
-     * Checks that need neither the join statistics nor the settings.
+     * Проверки, которым не нужны ни статистика join, ни настройки.
      *
-     * @param buildBytes size of the partition on the side to build, negative without map statistics
+     * @param buildBytes размер партиции на стороне, по которой строится таблица, отрицательный без map-статистики
      */
     static Optional<Decision> rejectWithoutStatistics(final JoinType joinType, final SplitPartition partition,
                                                       final long buildBytes) {
@@ -122,9 +126,9 @@ final class HashJoinPolicy {
     }
 
     /**
-     * @param hash    the pieces go to the hash join
-     * @param details the partition and the numbers the decision is based on, for the log
-     * @param reason  why the partition stays in the sort-merge join, {@code null} for the hash join
+     * @param hash    куски уходят в hash join
+     * @param details партиция и числа, на которых основано решение, для журнала
+     * @param reason  почему партиция остаётся в sort-merge join, {@code null} для hash join
      */
     record Decision(boolean hash, String details, String reason) {
 
@@ -141,7 +145,7 @@ final class HashJoinPolicy {
         }
     }
 
-    /** The hash table of one build partition, rows estimated by its share of the stage bytes. */
+    /** Хеш-таблица одной build-партиции, строки оцениваются по её доле в байтах стадии. */
     private static Optional<BuildTable> buildTable(final ShuffleQueryStageExec stage, final long partitionBytes,
                                                    final long stageBytes) {
         final Statistics stats = stage.getRuntimeStatistics();
@@ -165,9 +169,9 @@ final class HashJoinPolicy {
     }
 
     /**
-     * The streamed side may be split for the join type ({@link SkewJoinCandidate#canSplitLeft},
-     * {@link SkewJoinCandidate#canSplitRight}) and the other side may be built. A whole outer side built against
-     * every piece of the other side would emit its unmatched rows once per piece.
+     * Потоковую сторону можно резать для этого типа join ({@link SkewJoinCandidate#canSplitLeft},
+     * {@link SkewJoinCandidate#canSplitRight}), а по другой стороне можно строить таблицу. Целая внешняя сторона,
+     * построенная против каждого куска другой стороны, выдала бы свои строки без пары по разу на каждый кусок.
      */
     static boolean canHashPieces(final JoinType t, final boolean buildRight) {
         return buildRight

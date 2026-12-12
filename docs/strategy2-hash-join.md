@@ -4,8 +4,8 @@
 игрушечном примере, потом числа проекта, термины - в легенде. Ссылки вида `Файл.scala:строка` ведут в исходники
 Spark 4.1.3 (тег `v4.1.3`) и собраны в конце разделов, в списках «Где проверить».
 
-Код: пакет `com.vanmors.spark.extensions.extension.skew`, классы `HybridSkewJoin`, `HashJoinPolicy`,
-`HybridBranches`, `SplitPartition`, `JoinReadSpecs`, `HashBuildEstimate`. Материалы задачи (исследование, план,
+Код: пакет `com.vanmors.spark.extensions.extension.skew.hybrid`, классы `HybridSkewJoin`, `HashJoinPolicy`,
+`HybridBranches`, `SplitPartition`; общий `JoinReadSpecs` - в `...skew`, `HashBuildEstimate` - в `...skew.model`. Материалы задачи (исследование, план,
 ревью, отчёты тестов и эксперимента) - `.claude/tasks/strategy2-shj/`. Замеры - раздел «Результаты замеров 10.12»
 ниже и серия 5 в `skew-join-measurements.md`.
 
@@ -361,7 +361,7 @@ SMJ выдаёт строки, отсортированные по ключу, �
 `ValidateRequirements.scala:44,51` (проверяет только `requiredChildOrdering`); `V1Writes.scala:109-112`;
 `FileFormatDataWriter.scala:383`; `objects.scala:316`; `SparkStrategies.scala:84`; `SparkPlan.scala:112-136`;
 `TreeNode.scala:175`; `InsertAdaptiveSparkPlan.scala:55-58`; `commands.scala:110`; `WriteFiles.scala:61`;
-`joins.scala:391-404` (какую сторону можно строить); `HybridSkewJoin.java:108-132` (порядок проверок стадии);
+`joins.scala:391-404` (какую сторону можно строить); `HybridSkewJoin.java:137-162` (порядок проверок стадии);
 `limit.scala:310,322,348` (top-N сортирует сам).
 
 ---
@@ -561,7 +561,7 @@ E2, B2, F), `buildDataSize` на задачу, признак «hash в план
 
 Где проверить: `AdaptiveSparkPlanExec.scala:170-183` (кому передаётся `requiredDistribution`);
 `SparkStrategies.scala:92` (`SpecialLimits`, top-N); `limit.scala:310,322,348` (`TakeOrderedAndProjectExec`);
-`HybridSkewJoin.java:167` (`reliesOnJoinOrdering`), `:265` (один SHJ без `Union`);
+`HybridSkewJoin.java:198` (`reliesOnJoinOrdering`), `UnionLift.java:96` (один SHJ без `Union`);
 `.claude/tasks/strategy2-shj/review-report.md` (рекомендация 1), `test-report.md` (таблица «Откат и отказ»).
 
 ---

@@ -8,8 +8,8 @@ import java.util.List;
 import java.util.Locale;
 
 /**
- * Realized skew of a generated fact table: shares of the top-1/10/100 keys versus theory, distinct keys and a
- * content checksum (to verify that the same seed reproduces the same data).
+ * Фактический перекос сгенерированной таблицы фактов: доли top-1/10/100 ключей против теории, число различных
+ * ключей и контрольная сумма содержимого (чтобы проверить, что тот же seed воспроизводит те же данные).
  */
 public record SkewStats(long rows,
                         long distinctKeys,
@@ -23,7 +23,7 @@ public record SkewStats(long rows,
                         List<long[]> topKeys) {
 
     /**
-     * Requires several full scans of {@code transactions}; cache the dataset first.
+     * Требует нескольких полных проходов по {@code transactions}; сначала закэшируйте датасет.
      */
     public static SkewStats compute(final Dataset<Row> transactions, final DataGenConfig config) {
         final long rows = transactions.count();

@@ -1,4 +1,4 @@
-package com.vanmors.spark.extensions.extension.skew;
+package com.vanmors.spark.extensions.extension.skew.hybrid;
 
 import org.apache.spark.sql.execution.CoalescedPartitionSpec$;
 import org.apache.spark.sql.execution.PartialReducerPartitionSpec;
@@ -13,14 +13,14 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Distribution of join tasks between the branches of {@link HybridSkewJoin}, on hand-made read specs: covers
- * the cases the local data does not produce (all tasks are pieces, pieces on both sides, both sides split).
+ * Распределение задач join по веткам {@link HybridSkewJoin} на собранных вручную спецификациях чтения: покрывает
+ * случаи, которых не дают локальные данные (все задачи - куски, куски с обеих сторон, разрезаны обе стороны).
  */
 class HybridBranchesTest {
 
     @Test
     void of_whenLeftSplit_movesPiecesToBuildRightInOrder() {
-        // Execution: partition 1 is split on the left into two pieces
+        // Execution: партиция 1 разрезана слева на два куска
         List<ShufflePartitionSpec> left = List.of(whole(0, 10), piece(1, 0, 2, 300), piece(1, 2, 4, 200), whole(2, 10));
         List<ShufflePartitionSpec> right = List.of(whole(0, 5), whole(1, 5), whole(1, 5), whole(2, 5));
         List<SplitPartition> asked = new ArrayList<>();
@@ -37,7 +37,7 @@ class HybridBranchesTest {
 
     @Test
     void of_whenBothSidesSplit_keepsPartitionInSortMerge() {
-        // Execution: cartesian product of 2 x 2 pieces of partition 0
+        // Execution: декартово произведение 2 x 2 кусков партиции 0
         List<ShufflePartitionSpec> left = List.of(piece(0, 0, 2, 300), piece(0, 0, 2, 300),
                 piece(0, 2, 4, 300), piece(0, 2, 4, 300));
         List<ShufflePartitionSpec> right = List.of(piece(0, 0, 1, 100), piece(0, 1, 2, 100),
@@ -63,7 +63,7 @@ class HybridBranchesTest {
 
     @Test
     void of_whenPiecesOnDifferentSides_buildsBothSides() {
-        // Execution: partition 0 split on the left, partition 1 on the right
+        // Execution: партиция 0 разрезана слева, партиция 1 - справа
         List<ShufflePartitionSpec> left = List.of(piece(0, 0, 2, 300), piece(0, 2, 4, 300), whole(1, 5), whole(1, 5));
         List<ShufflePartitionSpec> right = List.of(whole(0, 5), whole(0, 5), piece(1, 0, 2, 300), piece(1, 2, 4, 300));
         HybridBranches branches = HybridBranches.of(left, right, p -> true);

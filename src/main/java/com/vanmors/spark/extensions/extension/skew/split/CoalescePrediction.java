@@ -1,6 +1,10 @@
-package com.vanmors.spark.extensions.extension.skew;
+package com.vanmors.spark.extensions.extension.skew.split;
 
 import com.vanmors.spark.extensions.api.ScalaInterop;
+import com.vanmors.spark.extensions.extension.skew.JoinReadSpecs;
+import com.vanmors.spark.extensions.extension.skew.SkewJoinCandidate;
+import com.vanmors.spark.extensions.extension.skew.SkewJoinConf;
+import com.vanmors.spark.extensions.extension.skew.hybrid.UnionLift;
 import org.apache.spark.MapOutputStatistics;
 import org.apache.spark.sql.execution.CoalescedPartitionSpec;
 import org.apache.spark.sql.execution.PartialReducerPartitionSpec;
@@ -19,13 +23,13 @@ import java.util.Deque;
 import java.util.List;
 
 /**
- * The tasks a skew join stage will get after {@code CoalesceShufflePartitions}, predicted in the prep phase by
- * calling the same {@code ShufflePartitionsUtil.coalescePartitions} with the same parameters
- * ({@code CoalesceShufflePartitions.scala:59-112}). Only a stage with one coalesce group is predicted
- * ({@link #singleGroup}); with several groups Spark divides {@code minNumPartitions} between them.
+ * Задачи, которые получит стадия skew join после {@code CoalesceShufflePartitions}, предсказанные в prep-фазе
+ * вызовом того же {@code ShufflePartitionsUtil.coalescePartitions} с теми же параметрами
+ * ({@code CoalesceShufflePartitions.scala:59-112}). Предсказывается только стадия с одной группой склейки
+ * ({@link #singleGroup}); при нескольких группах Spark делит {@code minNumPartitions} между ними.
  * <p>
- * Assumption: the join stage is coalesced; with {@code applyFinalStageShuffleOptimizations = false} a final stage
- * is not, and the prep rule cannot tell the final stage.
+ * Допущение: стадия join склеивается; при {@code applyFinalStageShuffleOptimizations = false} финальная стадия
+ * не склеивается, а prep-правило не может отличить финальную стадию.
  */
 final class CoalescePrediction {
 
@@ -33,8 +37,8 @@ final class CoalescePrediction {
     }
 
     /**
-     * @param specs read specs of the skew join, one pair per task; {@code null} when nothing is split
-     * @return the specs after coalescing, the input specs (or whole partitions) when Spark would not coalesce
+     * @param specs спецификации чтения skew join, по паре на задачу; {@code null}, когда ничего не разрезано
+     * @return спецификации после склейки; входные спецификации (или целые партиции), когда Spark не стал бы склеивать
      */
     static JoinReadSpecs tasks(final ShuffleQueryStageExec left, final ShuffleQueryStageExec right,
                                final JoinReadSpecs specs, final SkewJoinConf conf) {
@@ -42,7 +46,7 @@ final class CoalescePrediction {
         if (!conf.coalesceEnabled()) {
             return input;
         }
-        // A join group has two stages, so Spark takes the default advisory size, not the stage's own
+        // В группе join две стадии, поэтому Spark берёт advisory-размер по умолчанию, а не собственный размер стадии
         // (CoalesceShufflePartitions.scala:136-141)
         final long advisory = conf.advisoryPartitionSize();
         final boolean split = specs != null && hasPieces(specs);
@@ -60,7 +64,7 @@ final class CoalescePrediction {
         return new JoinReadSpecs(ScalaInterop.toJava(coalesced.get(0)), ScalaInterop.toJava(coalesced.get(1)));
     }
 
-    /** @return bytes read by every task from both sides */
+    /** @return байты, которые каждая задача читает с обеих сторон */
     static long[] costs(final JoinReadSpecs tasks, final long[] leftSizes, final long[] rightSizes) {
         final long[] leftPrefix = prefixSums(leftSizes);
         final long[] rightPrefix = prefixSums(rightSizes);
@@ -72,8 +76,8 @@ final class CoalescePrediction {
     }
 
     /**
-     * Whether the join is alone in its coalesce group: the leaves of its stage (the subtree under the nearest
-     * exchange above the join, or the whole plan) are exactly the two stages of the join.
+     * Один ли join в своей группе склейки: листья его стадии (поддерево под ближайшим exchange над join или
+     * весь план) - это ровно две стадии join.
      */
     static boolean singleGroup(final SparkPlan root, final SkewJoinCandidate join) {
         final Deque<SparkPlan> ancestors = new ArrayDeque<>();

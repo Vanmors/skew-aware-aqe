@@ -1,10 +1,13 @@
-package com.vanmors.spark.extensions.extension.skew;
+package com.vanmors.spark.extensions.extension.skew.hybrid;
 
 import com.vanmors.spark.extensions.api.ScalaInterop;
 import com.vanmors.spark.extensions.datagen.DataGenConfig;
 import com.vanmors.spark.extensions.datagen.KeyDistribution;
 import com.vanmors.spark.extensions.datagen.SyntheticDataGenerator;
 import com.vanmors.spark.extensions.extension.SkewExtensions;
+import com.vanmors.spark.extensions.extension.skew.SkewJoinConf;
+import com.vanmors.spark.extensions.extension.skew.model.HashBuildEstimate;
+import com.vanmors.spark.extensions.extension.skew.split.RuntimeSkewJoin;
 import org.apache.spark.api.java.function.MapPartitionsFunction;
 import org.apache.spark.sql.Dataset;
 import org.apache.spark.sql.Encoders;
@@ -70,8 +73,8 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * {@link HybridSkewJoin} on a local session: the prep phase splits the hot partition ({@link RuntimeSkewJoin}
- * or the built-in skew join), the rule moves its pieces to a shuffled hash join.
+ * {@link HybridSkewJoin} на локальной сессии: prep-фаза режет горячую партицию ({@link RuntimeSkewJoin}
+ * или штатный skew join), правило переносит её куски в shuffled hash join.
  */
 class HybridSkewJoinTest {
 
@@ -143,7 +146,7 @@ class HybridSkewJoinTest {
         Dataset<Row> q = joinAggregate(gen.generateTransactions(8), gen.generateUsers(4), "inner");
         Row row = q.collectAsList().get(0);
 
-        // Verification: every branch is one codegen block with the partial aggregate fused with its join
+        // Verification: каждая ветка - один блок codegen, в котором частичная агрегация слита со своим join
         assertAnswer(gen.expectedJoinAggregate(gen.generateTransactions(8)), row);
         UnionExec union = unionInJoinStage(nodes(q));
         List<SparkPlan> joins = ScalaInterop.toJava(union.children()).stream()
@@ -161,7 +164,7 @@ class HybridSkewJoinTest {
         Dataset<Row> q = joinAggregate(gen.generateTransactions(8), gen.generateUsers(4), "inner");
         Row row = q.collectAsList().get(0);
 
-        // Verification: each union branch is a codegen block rooted at the join
+        // Verification: каждая ветка union - блок codegen с корнем в join
         assertAnswer(gen.expectedJoinAggregate(gen.generateTransactions(8)), row);
         List<UnionExec> unions = nodes(q).stream().filter(UnionExec.class::isInstance).map(UnionExec.class::cast)
                 .toList();
@@ -175,7 +178,7 @@ class HybridSkewJoinTest {
 
     @Test
     void apply_whenFilterOverJoin_duplicatesFilterInBranches() {
-        // Execution: a predicate on the right side that keeps null rows stays above a left outer join
+        // Execution: предикат по правой стороне, пропускающий строки с null, остаётся над left outer join
         SyntheticDataGenerator gen = generator(KeyDistribution.hotKeys(1, 0.8));
         Dataset<Row> q = filteredLeftOuterJoin(gen);
         Row row = q.collectAsList().get(0);
@@ -203,7 +206,7 @@ class HybridSkewJoinTest {
         spark.conf().set(SkewJoinConf.HASH_JOIN_ENABLED, "false");
         List<Row> reference = sorted(groupedByAmount(gen).collectAsList());
 
-        // Verification: the partial aggregate with grouping keys is repeated in both branches
+        // Verification: частичная агрегация с ключами группировки повторена в обеих ветках
         assertEquals(reference, rows);
         assertEquals(10, rows.size());
         UnionExec union = unionInJoinStage(nodes(q));
@@ -216,8 +219,8 @@ class HybridSkewJoinTest {
 
     @Test
     void apply_whenNondeterministicProjectOverJoin_keepsSortMergeJoin() {
-        // Execution: monotonically_increasing_id takes the partition index, which restarts in every union branch;
-        // amount stays in the shuffle, otherwise the hot key compresses too well to be split
+        // Execution: monotonically_increasing_id берёт индекс партиции, который начинается заново в каждой ветке union;
+        // amount остаётся в shuffle, иначе горячий ключ сжимается слишком хорошо и его не режут
         SyntheticDataGenerator gen = generator(KeyDistribution.hotKeys(1, 0.8));
         Dataset<Row> transactions = gen.generateTransactions(8);
         Dataset<Row> users = gen.generateUsers(4);
@@ -235,7 +238,7 @@ class HybridSkewJoinTest {
 
     @Test
     void apply_whenCodegenNodeAboveJoin_keepsSortMergeJoin() {
-        // Execution: GenerateExec (explode) supports codegen and is not repeated in the branches
+        // Execution: GenerateExec (explode) поддерживает codegen и не повторяется в ветках
         SyntheticDataGenerator gen = generator(KeyDistribution.hotKeys(1, 0.8));
         Dataset<Row> transactions = gen.generateTransactions(8);
         Dataset<Row> users = gen.generateUsers(4);
@@ -283,7 +286,7 @@ class HybridSkewJoinTest {
 
     @Test
     void apply_whenBuiltInSkewJoin_joinsPiecesWithShuffledHashJoin() {
-        // Execution: variant B2, OptimizeSkewedJoin splits, RuntimeSkewJoin is off
+        // Execution: вариант B2, режет OptimizeSkewedJoin, RuntimeSkewJoin выключен
         spark.conf().set(SkewJoinConf.ENABLED, "false");
         spark.conf().set("spark.sql.adaptive.skewJoin.enabled", "true");
         spark.conf().set("spark.sql.adaptive.skewJoin.skewedPartitionThresholdInBytes", "100KB");
@@ -299,7 +302,7 @@ class HybridSkewJoinTest {
 
     @Test
     void apply_whenBuiltInSkewJoinLeftOuterWithMissingKeys_keepsUnmatchedRows() {
-        // Execution: variant B2 on a left outer join, every third key is missing in users
+        // Execution: вариант B2 на left outer join, в users нет каждого третьего ключа
         spark.conf().set(SkewJoinConf.ENABLED, "false");
         spark.conf().set("spark.sql.adaptive.skewJoin.enabled", "true");
         spark.conf().set("spark.sql.adaptive.skewJoin.skewedPartitionThresholdInBytes", "100KB");
@@ -317,7 +320,7 @@ class HybridSkewJoinTest {
 
     @Test
     void apply_whenJoinIsSortedWithinPartitions_keepsSortMergeJoin() {
-        // Execution: RemoveRedundantSorts drops the sort over the join, the final stage relies on the SMJ ordering
+        // Execution: RemoveRedundantSorts убирает сортировку над join, финальная стадия полагается на порядок SMJ
         SyntheticDataGenerator gen = generator(KeyDistribution.hotKeys(1, 0.8));
         Dataset<Row> transactions = gen.generateTransactions(8);
         Dataset<Row> users = gen.generateUsers(4);
@@ -337,8 +340,8 @@ class HybridSkewJoinTest {
 
     @Test
     void apply_whenJoinIsWrittenPartitionedByKey_writesAllRows(@TempDir Path dir) throws Exception {
-        // Execution: V1Writes sorts the rows by user_id, RemoveRedundantSorts drops that sort over the SMJ; 1 000
-        // users keep the number of partition directories small
+        // Execution: V1Writes сортирует строки по user_id, RemoveRedundantSorts убирает эту сортировку над SMJ;
+        // 1 000 пользователей - чтобы каталогов партиций было немного
         SyntheticDataGenerator gen = new SyntheticDataGenerator(spark,
                 new DataGenConfig(TRANSACTIONS, 1_000, KeyDistribution.hotKeys(1, 0.8)));
         Dataset<Row> transactions = gen.generateTransactions(8);
@@ -366,8 +369,8 @@ class HybridSkewJoinTest {
 
     @Test
     void apply_whenMapPartitionsReadsSortedJoin_keepsOrdering() {
-        // Execution: RemoveRedundantSorts drops the sortWithinPartitions over the SMJ, MapPartitionsExec reports no
-        // ordering, so only the logical Sort above the join tells that the rows must stay sorted
+        // Execution: RemoveRedundantSorts убирает sortWithinPartitions над SMJ, MapPartitionsExec не сообщает
+        // порядок, поэтому только логический Sort над join говорит, что строки должны остаться отсортированными
         SyntheticDataGenerator gen = generator(KeyDistribution.hotKeys(1, 0.8));
         Dataset<Row> transactions = gen.generateTransactions(8);
         Dataset<Row> users = gen.generateUsers(4);
@@ -389,14 +392,14 @@ class HybridSkewJoinTest {
 
     @Test
     void apply_whenTopNOverJoin_joinsPiecesWithShuffledHashJoin() {
-        // Execution: TakeOrderedAndProjectExec over the SMJ in the final stage links to a logical Sort over the join
+        // Execution: TakeOrderedAndProjectExec над SMJ в финальной стадии связан с логическим Sort над join
         SyntheticDataGenerator gen = generator(KeyDistribution.hotKeys(1, 0.8));
         Dataset<Row> q = topAmounts(gen);
         List<Long> amounts = amounts(q.collectAsList());
         spark.conf().set(SkewJoinConf.HASH_JOIN_ENABLED, "false");
         List<Long> reference = amounts(topAmounts(gen).collectAsList());
 
-        // Verification: amounts may repeat, so only the amounts are compared, not the rows at the cutoff
+        // Verification: суммы могут повторяться, поэтому сравниваются только суммы, а не строки на границе отсечения
         assertEquals(reference, amounts);
         assertEquals(20, amounts.size());
         List<SparkPlan> nodes = nodes(q);
@@ -407,8 +410,8 @@ class HybridSkewJoinTest {
 
     @Test
     void apply_whenTopNOrderedByJoinKey_returnsSameKeysAsSortMergeJoin() {
-        // Execution: ordered by the join key, the top-N over the plain SMJ takes a prefix of every partition
-        // (limit.scala:325,358); the limit covers all rows below the hot key and a part of the hot key
+        // Execution: при порядке по ключу join top-N над обычным SMJ берёт префикс каждой партиции
+        // (limit.scala:325,358); лимит покрывает все строки ниже горячего ключа и часть горячего ключа
         SyntheticDataGenerator gen = generator(KeyDistribution.hotKeys(new long[]{HOT_KEY}, new double[]{0.8}));
         long rowsBelowHotKey = gen.generateTransactions(8).filter(col("user_id").lt(HOT_KEY)).count();
         int limit = Math.toIntExact(rowsBelowHotKey + 50);
@@ -418,7 +421,7 @@ class HybridSkewJoinTest {
         Dataset<Row> reference = firstByUserId(gen, limit);
         List<Long> referenceUserIds = userIds(reference.collectAsList());
 
-        // Verification: rows of the hot key at the cutoff may differ, so only the keys are compared
+        // Verification: строки горячего ключа на границе отсечения могут различаться, поэтому сравниваются только ключи
         assertTrue(rowsBelowHotKey > 0);
         assertEquals(referenceUserIds, userIds);
         assertEquals(limit, userIds.size());
@@ -448,7 +451,7 @@ class HybridSkewJoinTest {
 
     @Test
     void apply_whenLeftOuterWithMissingKeys_keepsUnmatchedRows() {
-        // Execution: every third key is missing in users; the key is unique there, so each transaction gives one row
+        // Execution: в users нет каждого третьего ключа; ключ там уникален, поэтому каждая транзакция даёт одну строку
         SyntheticDataGenerator gen = generator(KeyDistribution.hotKeys(1, 0.8));
         Dataset<Row> users = gen.generateUsers(4).filter("user_id % 3 != 0");
         Dataset<Row> q = joinAggregate(gen.generateTransactions(8), users, "left_outer");
@@ -462,7 +465,7 @@ class HybridSkewJoinTest {
 
     @Test
     void apply_whenRightOuterSkewedOnRight_buildsLeftSide() {
-        // Execution: transactions on the right, only the right side may be split
+        // Execution: transactions справа, резать можно только правую сторону
         SyntheticDataGenerator gen = generator(KeyDistribution.hotKeys(1, 0.8));
         Dataset<Row> users = gen.generateUsers(4);
         Dataset<Row> transactions = gen.generateTransactions(8);
@@ -508,8 +511,8 @@ class HybridSkewJoinTest {
 
     @Test
     void apply_whenBothSidesSplit_keepsPartitionInSortMergeJoin() {
-        // Execution: users get ~100 000 extra keys that hash to the hot partition and match nothing, so the hot
-        // partition is big on both sides without a join explosion; spark mode splits both sides
+        // Execution: в users добавляется ~100 000 лишних ключей, которые попадают в горячую партицию и ни с чем не
+        // совпадают, поэтому горячая партиция большая с обеих сторон без взрыва join; режим spark режет обе стороны
         spark.conf().set(SkewJoinConf.MODE, SkewJoinConf.MODE_SPARK);
         spark.conf().set("spark.sql.adaptive.skewJoin.skewedPartitionThresholdInBytes", "100KB");
         spark.conf().set("spark.sql.adaptive.advisoryPartitionSizeInBytes", "100KB");
@@ -538,7 +541,7 @@ class HybridSkewJoinTest {
         Dataset<Row> q = joinAggregate(gen.generateTransactions(8), gen.generateUsers(4), "inner");
         q.collectAsList();
 
-        // Verification: buildDataSize per task against the estimate from the runtime statistics of users (H6)
+        // Verification: buildDataSize на задачу против оценки по runtime-статистике users (H6)
         ShuffledHashJoinExec shj = hashJoins(nodes(q)).get(0);
         AQEShuffleReadExec build = readsOf(shj.right()).get(0);
         ShuffleQueryStageExec users = (ShuffleQueryStageExec) build.child();
@@ -557,7 +560,7 @@ class HybridSkewJoinTest {
 
     @Test
     void rewritePlan_whenValidationFails_returnsOriginalPlan() {
-        // Execution: the join stage plan of strategy 1 (partial aggregate over the join), before code generation
+        // Execution: план стадии join стратегии 1 (частичная агрегация над join), до генерации кода
         SparkPlan stagePlan = strategy1JoinStage();
         SparkPlan rejected = HybridSkewJoin.rewritePlan(stagePlan, settings(), plan -> false);
         SparkPlan accepted = HybridSkewJoin.rewritePlan(stagePlan, settings(), ValidateRequirements::validate);
@@ -607,7 +610,7 @@ class HybridSkewJoinTest {
 
     @Test
     void rewritePlan_whenStageOutputIsOrderedByJoin_returnsOriginalPlan() {
-        // Execution: the join itself is the stage root, its output is sorted by the key, the union is not
+        // Execution: сам join - корень стадии, его вывод отсортирован по ключу, а union - нет
         SortMergeJoinExec join = (SortMergeJoinExec) localNodes(strategy1JoinStage()).stream()
                 .filter(SortMergeJoinExec.class::isInstance).findFirst().orElseThrow();
         SparkPlan result = HybridSkewJoin.rewritePlan(join, settings(), ValidateRequirements::validate);
@@ -616,9 +619,9 @@ class HybridSkewJoinTest {
         assertSame(join, result);
     }
 
-    // ------------------------------------------------------------------ helpers
+    // ------------------------------------------------------------------ вспомогательные методы
 
-    /** Child of the exchange over the skew join of strategy 1, as the stage optimizer rules see it. */
+    /** Ребёнок exchange над skew join стратегии 1 в том виде, в каком его видят правила оптимизации стадии. */
     private static SparkPlan strategy1JoinStage() {
         spark.conf().set(SkewJoinConf.HASH_JOIN_ENABLED, "false");
         SyntheticDataGenerator gen = generator(KeyDistribution.hotKeys(1, 0.8));
@@ -631,7 +634,7 @@ class HybridSkewJoinTest {
                 .findFirst().orElseThrow();
     }
 
-    /** The union of strategy 2 as the root of the join stage: the child of its exchange. */
+    /** Union стратегии 2 как корень стадии join: ребёнок её exchange. */
     private static UnionExec unionInJoinStage(List<SparkPlan> nodes) {
         return nodes.stream()
                 .filter(node -> node instanceof ShuffleExchangeExec exchange && exchange.child() instanceof UnionExec)
@@ -639,7 +642,7 @@ class HybridSkewJoinTest {
                 .findFirst().orElseThrow(() -> new AssertionError("no union under an exchange: " + nodes.get(0)));
     }
 
-    /** The plan under the exchange of the join stage. */
+    /** План под exchange стадии join. */
     private static SparkPlan stageWithJoin(List<SparkPlan> nodes) {
         return nodes.stream()
                 .filter(ShuffleExchangeExec.class::isInstance)
@@ -649,8 +652,8 @@ class HybridSkewJoinTest {
     }
 
     /**
-     * The join of a codegen block whose root chain (no {@code InputAdapter}) passes a {@code HashAggregateExec}
-     * before reaching the join.
+     * Join блока codegen, у которого цепочка от корня (без {@code InputAdapter}) проходит {@code HashAggregateExec}
+     * раньше, чем доходит до join.
      */
     private static SparkPlan joinFusedWithAggregate(SparkPlan branch) {
         assertTrue(branch instanceof WholeStageCodegenExec, branch.toString());
@@ -716,7 +719,7 @@ class HybridSkewJoinTest {
                 .orderBy(transactions.col("user_id")).limit(limit);
     }
 
-    /** Whether the single top-N of the plan sees its child ordered by the sort keys (limit.scala:322,348). */
+    /** Видит ли единственный top-N плана своего ребёнка упорядоченным по ключам сортировки (limit.scala:322,348). */
     private static boolean takesPrefixOfPartitions(List<SparkPlan> nodes) {
         List<TakeOrderedAndProjectExec> topN = nodes.stream()
                 .filter(TakeOrderedAndProjectExec.class::isInstance).map(TakeOrderedAndProjectExec.class::cast)
@@ -738,7 +741,7 @@ class HybridSkewJoinTest {
         assertEquals(expected[1], row.getLong(1));
     }
 
-    /** One SHJ with {@code isSkewJoin}, the given build side and only pieces on the streamed side. */
+    /** Один SHJ с {@code isSkewJoin}, заданной build-стороной и только кусками на потоковой стороне. */
     private static void assertHashJoinOverPieces(List<SparkPlan> nodes, Object buildSide) {
         List<ShuffledHashJoinExec> joins = hashJoins(nodes);
         assertEquals(1, joins.size(), String.valueOf(nodes.get(0)));
@@ -752,7 +755,7 @@ class HybridSkewJoinTest {
         assertTrue(specs.stream().allMatch(PartialReducerPartitionSpec.class::isInstance), specs.toString());
     }
 
-    /** Rows of the partition, negated when its first column is not sorted. */
+    /** Число строк партиции, со знаком минус, когда её первая колонка не отсортирована. */
     private static Iterator<Long> rowsIfSorted(Iterator<Row> rows) {
         long count = 0;
         long previous = Long.MIN_VALUE;
@@ -766,7 +769,7 @@ class HybridSkewJoinTest {
         return List.of(sorted ? count : -count).iterator();
     }
 
-    /** Executed plans of the queries that finished while registered. */
+    /** Выполненные планы запросов, завершившихся, пока слушатель зарегистрирован. */
     private static final class PlanCapture implements QueryExecutionListener {
         private final List<SparkPlan> plans = new CopyOnWriteArrayList<>();
 
@@ -786,7 +789,7 @@ class HybridSkewJoinTest {
         }
     }
 
-    /** All nodes of the final plan, including the plans inside query stages. */
+    /** Все узлы итогового плана, включая планы внутри стадий запроса. */
     private static List<SparkPlan> nodes(Dataset<?> q) {
         return nodes(((org.apache.spark.sql.classic.Dataset<?>) q).queryExecution().executedPlan());
     }
@@ -817,7 +820,7 @@ class HybridSkewJoinTest {
                 .filter(SortMergeJoinExec::isSkewJoin).toList();
     }
 
-    /** Nodes under {@code root} without entering the query stages. */
+    /** Узлы под {@code root} без захода внутрь стадий запроса. */
     private static List<SparkPlan> localNodes(SparkPlan root) {
         List<SparkPlan> nodes = new ArrayList<>();
         Deque<SparkPlan> stack = new ArrayDeque<>(List.of(root));
@@ -834,7 +837,7 @@ class HybridSkewJoinTest {
                 .map(AQEShuffleReadExec.class::cast).toList();
     }
 
-    /** The plan as the stage optimizer rules see it: before {@code CollapseCodegenStages}. */
+    /** План в том виде, в каком его видят правила оптимизации стадии: до {@code CollapseCodegenStages}. */
     private static SparkPlan withoutCodegen(SparkPlan plan) {
         return plan.transformUp(ScalaInterop.partial((SparkPlan node) -> {
             if (node instanceof WholeStageCodegenExec codegen) {

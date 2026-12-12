@@ -1,10 +1,11 @@
-package com.vanmors.spark.extensions.extension.skew;
+package com.vanmors.spark.extensions.extension.skew.hybrid;
 
 import com.vanmors.spark.extensions.api.ScalaInterop;
 import com.vanmors.spark.extensions.datagen.DataGenConfig;
 import com.vanmors.spark.extensions.datagen.KeyDistribution;
 import com.vanmors.spark.extensions.datagen.SyntheticDataGenerator;
 import com.vanmors.spark.extensions.extension.SkewExtensions;
+import com.vanmors.spark.extensions.extension.skew.SkewJoinConf;
 import org.apache.spark.sql.Dataset;
 import org.apache.spark.sql.Row;
 import org.apache.spark.sql.SparkSession;
@@ -41,8 +42,8 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * {@link UnionLift} on the join stage of strategy 1 ({@code HashAggregate(partial, Project(SortMergeJoin(skew)))}),
- * as the stage optimizer rules see it.
+ * {@link UnionLift} на стадии join стратегии 1 ({@code HashAggregate(partial, Project(SortMergeJoin(skew)))})
+ * в том виде, в каком её видят правила оптимизации стадии.
  */
 class UnionLiftTest {
 
@@ -90,7 +91,7 @@ class UnionLiftTest {
 
     @Test
     void find_whenNondeterministicProject_stopsBelowIt() {
-        // Execution: the project over the join gets monotonically_increasing_id()
+        // Execution: project над join получает monotonically_increasing_id()
         SortMergeJoinExec join = join(stage);
         List<NamedExpression> projectList = new ArrayList<>(ScalaInterop.toJava(join.output()));
         projectList.add(new Alias(new MonotonicallyIncreasingID(), "id", NamedExpression$.MODULE$.newExprId(),
@@ -107,7 +108,7 @@ class UnionLiftTest {
 
     @Test
     void build_whenTwoBranches_copiesChainIntoEach() {
-        // Execution: the join stands in for both the SMJ and the SHJ branch
+        // Execution: join подставляется и вместо ветки SMJ, и вместо ветки SHJ
         SortMergeJoinExec join = join(stage);
         UnionLift.Lift lift = UnionLift.find(stage, join).orElseThrow();
         SparkPlan union = UnionLift.build(lift, List.of(join, join));
@@ -129,20 +130,20 @@ class UnionLiftTest {
         SortMergeJoinExec join = join(stage);
         SparkPlan replaced = UnionLift.replace(stage, join, join.left());
 
-        // Verification: the target is found by reference, not by equality
+        // Verification: цель ищется по ссылке, а не по равенству
         assertSame(join.left(), replaced.children().head().children().head());
         assertSame(stage, UnionLift.replace(stage, join.copy(join.leftKeys(), join.rightKeys(), join.joinType(),
                 join.condition(), join.left(), join.right(), join.isSkewJoin()), join.left()));
     }
 
-    // ------------------------------------------------------------------ helpers
+    // ------------------------------------------------------------------ вспомогательные методы
 
     private static SortMergeJoinExec join(SparkPlan plan) {
         return (SortMergeJoinExec) localNodes(plan).stream().filter(SortMergeJoinExec.class::isInstance)
                 .findFirst().orElseThrow();
     }
 
-    /** Child of the exchange over the skew join of strategy 1, without code generation. */
+    /** Ребёнок exchange над skew join стратегии 1, без генерации кода. */
     private static SparkPlan strategy1JoinStage() {
         SyntheticDataGenerator gen = new SyntheticDataGenerator(spark,
                 new DataGenConfig(400_000, 100_000, KeyDistribution.hotKeys(1, 0.8)));

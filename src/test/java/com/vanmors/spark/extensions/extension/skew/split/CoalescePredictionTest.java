@@ -1,10 +1,13 @@
-package com.vanmors.spark.extensions.extension.skew;
+package com.vanmors.spark.extensions.extension.skew.split;
 
 import com.vanmors.spark.extensions.api.ScalaInterop;
 import com.vanmors.spark.extensions.datagen.DataGenConfig;
 import com.vanmors.spark.extensions.datagen.KeyDistribution;
 import com.vanmors.spark.extensions.datagen.SyntheticDataGenerator;
 import com.vanmors.spark.extensions.extension.SkewExtensions;
+import com.vanmors.spark.extensions.extension.skew.JoinReadSpecs;
+import com.vanmors.spark.extensions.extension.skew.SkewJoinCandidate;
+import com.vanmors.spark.extensions.extension.skew.SkewJoinConf;
 import org.apache.spark.sql.Dataset;
 import org.apache.spark.sql.Row;
 import org.apache.spark.sql.SparkSession;
@@ -34,8 +37,8 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * {@link CoalescePrediction} against the coalesced reads of a sort-merge join in the final plan: the rule and the
- * built-in skew join are off, so the join is coalesced without pieces.
+ * {@link CoalescePrediction} против склеенных чтений sort-merge join в итоговом плане: правило и штатный
+ * skew join выключены, поэтому join склеивается без кусков.
  */
 class CoalescePredictionTest {
 
@@ -126,7 +129,7 @@ class CoalescePredictionTest {
 
     @Test
     void singleGroup_whenUnionOfTwoJoins_returnsFalse() {
-        // Execution: the join stage under a union with a second join, as for a union of two joins
+        // Execution: стадия join под union со вторым join, как при union двух join
         SparkPlan stage = joinExchange.child();
         SparkPlan union = new UnionExec(ScalaInterop.toScala(List.of(stage, stage)));
         boolean single = CoalescePrediction.singleGroup(union, candidate());
@@ -135,7 +138,7 @@ class CoalescePredictionTest {
         assertFalse(single);
     }
 
-    // ------------------------------------------------------------------ helpers
+    // ------------------------------------------------------------------ вспомогательные методы
 
     private static SkewJoinCandidate candidate() {
         return SkewJoinCandidate.forStages(join, stage(join.left()), stage(join.right()));

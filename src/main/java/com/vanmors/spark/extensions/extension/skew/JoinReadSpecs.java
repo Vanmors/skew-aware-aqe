@@ -5,20 +5,20 @@ import org.apache.spark.sql.execution.ShufflePartitionSpec;
 import java.util.List;
 
 /**
- * Read specs of both join sides, one pair per task.
+ * Спецификации чтения обеих сторон join, по паре на задачу.
  */
-record JoinReadSpecs(List<ShufflePartitionSpec> left, List<ShufflePartitionSpec> right) {
+public record JoinReadSpecs(List<ShufflePartitionSpec> left, List<ShufflePartitionSpec> right) {
 
-    JoinReadSpecs {
+    public JoinReadSpecs {
         left = List.copyOf(left);
         right = List.copyOf(right);
     }
 
-    boolean isEmpty() {
+    public boolean isEmpty() {
         return left.isEmpty();
     }
 
-    int size() {
+    public int size() {
         return left.size();
     }
 }

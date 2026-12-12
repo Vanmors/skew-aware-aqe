@@ -3,17 +3,17 @@ package com.vanmors.spark.extensions.extension;
 import com.vanmors.spark.extensions.api.ExtensionRegistry;
 import com.vanmors.spark.extensions.api.JavaExtensions;
 import com.vanmors.spark.extensions.api.PhysicalRule;
-import com.vanmors.spark.extensions.extension.skew.HybridSkewJoin;
-import com.vanmors.spark.extensions.extension.skew.RuntimeSkewJoin;
+import com.vanmors.spark.extensions.extension.skew.hybrid.HybridSkewJoin;
+import com.vanmors.spark.extensions.extension.skew.split.RuntimeSkewJoin;
 import org.apache.spark.sql.catalyst.rules.Rule;
 import org.apache.spark.sql.execution.SparkPlan;
 
 /**
- * Entry point for {@code spark.sql.extensions}: registers custom Catalyst rules.
+ * Точка входа для {@code spark.sql.extensions}: регистрирует собственные правила Catalyst.
  * <p>
- * {@code spark.vanmors.printStatistics=false} turns off {@link PrintStatisticsAQE}, e.g. in benchmarks.
- * The flag is read when the rule runs, not in the builder: builders are called while the session state is
- * being created, and touching {@code session.conf()} there recurses into that creation.
+ * {@code spark.vanmors.printStatistics=false} выключает {@link PrintStatisticsAQE}, например в бенчмарках.
+ * Флаг читается при выполнении правила, а не в builder: builder вызываются во время создания состояния
+ * сессии, и обращение к {@code session.conf()} там рекурсивно запускает это создание снова.
  */
 public class SkewExtensions extends JavaExtensions {
 
@@ -22,15 +22,15 @@ public class SkewExtensions extends JavaExtensions {
     @Override
     protected void register(ExtensionRegistry registry) {
         registry
-                // AQE: runs before each query stage is created, after the built-in OptimizeSkewedJoin
+                // AQE: выполняется перед созданием каждой стадии запроса, после штатного OptimizeSkewedJoin
                 .queryStagePrepRule(RuntimeSkewJoin::new)
                 .queryStagePrepRule(session -> new Switchable(new PrintStatisticsAQE(), PRINT_STATISTICS))
-                // AQE: runs when a query stage is created, after CoalesceShufflePartitions glued the other partitions
-                // around the pieces; off unless spark.vanmors.skewJoin.hashJoin.enabled=true
+                // AQE: выполняется при создании стадии запроса, после того как CoalesceShufflePartitions склеил
+                // остальные партиции вокруг кусков; выключено, если не задано spark.vanmors.skewJoin.hashJoin.enabled=true
                 .queryStageOptimizerRule(HybridSkewJoin::new);
     }
 
-    /** Runs {@code delegate} only while the SQL conf flag {@code key} is true (default true). */
+    /** Выполняет {@code delegate}, только пока флаг SQL conf {@code key} равен true (по умолчанию true). */
     private static final class Switchable extends PhysicalRule {
         private final Rule<SparkPlan> delegate;
         private final String key;

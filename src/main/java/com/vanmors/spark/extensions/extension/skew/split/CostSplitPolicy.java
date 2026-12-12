@@ -1,4 +1,9 @@
-package com.vanmors.spark.extensions.extension.skew;
+package com.vanmors.spark.extensions.extension.skew.split;
+
+import com.vanmors.spark.extensions.extension.skew.Sizes;
+import com.vanmors.spark.extensions.extension.skew.SkewJoinCandidate;
+import com.vanmors.spark.extensions.extension.skew.SkewJoinConf;
+import com.vanmors.spark.extensions.extension.skew.model.CostModel;
 
 import java.util.Arrays;
 import java.util.Locale;
@@ -11,9 +16,9 @@ import java.util.Locale;
  * <ol>
  *   <li>режется большая из сторон, которые разрешено резать для этого типа join; вторая повторяется
  *   для каждого куска;</li>
- *   <li>кандидаты — только явные выбросы: размер больше медианы × {@code skewedPartitionFactor} и не меньше
+ *   <li>кандидаты - только явные выбросы: размер больше медианы × {@code skewedPartitionFactor} и не меньше
  *   {@link SkewJoinConf#MIN_PARTITION_SIZE};</li>
- *   <li>{@code k = CostModel.bestSplits(...)}; k = 1 — партиция не больше доли ядра, не режем;</li>
+ *   <li>{@code k = CostModel.bestSplits(...)}; k = 1 - партиция не больше доли ядра, не режем;</li>
  *   <li>размер куска {@code ⌈S / k⌉}.</li>
  * </ol>
  * Модель времени здесь - нижняя граница {@link CostModel} (режим {@code costModel = bound}); режим {@code waves}
@@ -26,7 +31,7 @@ final class CostSplitPolicy implements SplitPolicy {
     private final double factor;
     private final long minSize;
     private final int cores;
-    /** W — сколько байт прочитает вся стадия join. */
+    /** W - сколько байт прочитает вся стадия join. */
     private final long work;
     private final long leftMedian;
     private final long rightMedian;

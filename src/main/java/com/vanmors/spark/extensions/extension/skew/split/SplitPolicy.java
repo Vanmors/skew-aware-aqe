@@ -1,5 +1,7 @@
-package com.vanmors.spark.extensions.extension.skew;
+package com.vanmors.spark.extensions.extension.skew.split;
 
+import com.vanmors.spark.extensions.extension.skew.SkewJoinCandidate;
+import com.vanmors.spark.extensions.extension.skew.SkewJoinConf;
 import org.apache.spark.sql.execution.SparkPlan;
 
 /**
@@ -34,7 +36,7 @@ interface SplitPolicy {
     }
 
     /**
-     * Целевой размер куска слева и справа; 0 — сторону не резать.
+     * Целевой размер куска слева и справа; 0 - сторону не резать.
      * Реальное число кусков определит {@code createSkewPartitionSpecs} по размерам map-выходов.
      */
     record SplitDecision(long leftTarget, long rightTarget) {
