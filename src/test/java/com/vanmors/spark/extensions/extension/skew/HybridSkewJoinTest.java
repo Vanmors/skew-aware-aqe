@@ -10,6 +10,7 @@ import org.apache.spark.sql.Dataset;
 import org.apache.spark.sql.Encoders;
 import org.apache.spark.sql.Row;
 import org.apache.spark.sql.SparkSession;
+import org.apache.spark.sql.catalyst.expressions.SortOrder$;
 import org.apache.spark.sql.catalyst.optimizer.BuildLeft$;
 import org.apache.spark.sql.catalyst.optimizer.BuildRight$;
 import org.apache.spark.sql.catalyst.plans.logical.Statistics;
@@ -20,6 +21,7 @@ import org.apache.spark.sql.execution.QueryExecution;
 import org.apache.spark.sql.execution.ShufflePartitionSpec;
 import org.apache.spark.sql.execution.SortExec;
 import org.apache.spark.sql.execution.SparkPlan;
+import org.apache.spark.sql.execution.TakeOrderedAndProjectExec;
 import org.apache.spark.sql.execution.UnionExec;
 import org.apache.spark.sql.execution.WholeStageCodegenExec;
 import org.apache.spark.sql.execution.adaptive.AQEShuffleReadExec;
@@ -69,6 +71,7 @@ class HybridSkewJoinTest {
     private static final int PARTITIONS = 50;
     private static final long TRANSACTIONS = 400_000;
     private static final long USERS = 100_000;
+    private static final long HOT_KEY = 1_250;
 
     private static SparkSession spark;
 
@@ -259,6 +262,50 @@ class HybridSkewJoinTest {
     }
 
     @Test
+    void apply_whenTopNOverJoin_joinsPiecesWithShuffledHashJoin() {
+        // Execution: TakeOrderedAndProjectExec over the SMJ in the final stage links to a logical Sort over the join
+        SyntheticDataGenerator gen = generator(KeyDistribution.hotKeys(1, 0.8));
+        Dataset<Row> q = topAmounts(gen);
+        List<Long> amounts = amounts(q.collectAsList());
+        spark.conf().set(SkewJoinConf.HASH_JOIN_ENABLED, "false");
+        List<Long> reference = amounts(topAmounts(gen).collectAsList());
+
+        // Verification: amounts may repeat, so only the amounts are compared, not the rows at the cutoff
+        assertEquals(reference, amounts);
+        assertEquals(20, amounts.size());
+        List<SparkPlan> nodes = nodes(q);
+        assertTrue(nodes.stream().anyMatch(TakeOrderedAndProjectExec.class::isInstance), plan(q));
+        assertTrue(nodes.stream().anyMatch(UnionExec.class::isInstance), plan(q));
+        assertHashJoinOverPieces(nodes, BuildRight$.MODULE$);
+    }
+
+    @Test
+    void apply_whenTopNOrderedByJoinKey_returnsSameKeysAsSortMergeJoin() {
+        // Execution: ordered by the join key, the top-N over the plain SMJ takes a prefix of every partition
+        // (limit.scala:325,358); the limit covers all rows below the hot key and a part of the hot key
+        SyntheticDataGenerator gen = generator(KeyDistribution.hotKeys(new long[]{HOT_KEY}, new double[]{0.8}));
+        long rowsBelowHotKey = gen.generateTransactions(8).filter(col("user_id").lt(HOT_KEY)).count();
+        int limit = Math.toIntExact(rowsBelowHotKey + 50);
+        Dataset<Row> q = firstByUserId(gen, limit);
+        List<Long> userIds = userIds(q.collectAsList());
+        spark.conf().set(SkewJoinConf.HASH_JOIN_ENABLED, "false");
+        Dataset<Row> reference = firstByUserId(gen, limit);
+        List<Long> referenceUserIds = userIds(reference.collectAsList());
+
+        // Verification: rows of the hot key at the cutoff may differ, so only the keys are compared
+        assertTrue(rowsBelowHotKey > 0);
+        assertEquals(referenceUserIds, userIds);
+        assertEquals(limit, userIds.size());
+        assertEquals(HOT_KEY, userIds.get(limit - 1).longValue());
+        assertTrue(nodes(reference).stream().noneMatch(UnionExec.class::isInstance), plan(reference));
+        assertTrue(takesPrefixOfPartitions(nodes(reference)), plan(reference));
+        List<SparkPlan> nodes = nodes(q);
+        assertFalse(takesPrefixOfPartitions(nodes), plan(q));
+        assertTrue(nodes.stream().anyMatch(UnionExec.class::isInstance), plan(q));
+        assertHashJoinOverPieces(nodes, BuildRight$.MODULE$);
+    }
+
+    @Test
     void apply_whenSparkMode_joinsPiecesWithShuffledHashJoin() {
         // Execution
         spark.conf().set(SkewJoinConf.MODE, SkewJoinConf.MODE_SPARK);
@@ -446,6 +493,39 @@ class HybridSkewJoinTest {
     private static Dataset<Row> joinAggregate(Dataset<Row> transactions, Dataset<Row> users, String joinType) {
         return transactions.join(users, transactions.col("user_id").equalTo(users.col("user_id")), joinType)
                 .agg(count(lit(1)).as("rows"), sum("amount").as("checksum"));
+    }
+
+    private static Dataset<Row> topAmounts(SyntheticDataGenerator gen) {
+        Dataset<Row> transactions = gen.generateTransactions(8);
+        Dataset<Row> users = gen.generateUsers(4);
+        return transactions.join(users, transactions.col("user_id").equalTo(users.col("user_id")))
+                .select(transactions.col("user_id"), transactions.col("amount"))
+                .orderBy(desc("amount")).limit(20);
+    }
+
+    private static Dataset<Row> firstByUserId(SyntheticDataGenerator gen, int limit) {
+        Dataset<Row> transactions = gen.generateTransactions(8);
+        Dataset<Row> users = gen.generateUsers(4);
+        return transactions.join(users, transactions.col("user_id").equalTo(users.col("user_id")))
+                .select(transactions.col("user_id"), transactions.col("amount"))
+                .orderBy(transactions.col("user_id")).limit(limit);
+    }
+
+    /** Whether the single top-N of the plan sees its child ordered by the sort keys (limit.scala:322,348). */
+    private static boolean takesPrefixOfPartitions(List<SparkPlan> nodes) {
+        List<TakeOrderedAndProjectExec> topN = nodes.stream()
+                .filter(TakeOrderedAndProjectExec.class::isInstance).map(TakeOrderedAndProjectExec.class::cast)
+                .toList();
+        assertEquals(1, topN.size(), String.valueOf(nodes.get(0)));
+        return SortOrder$.MODULE$.orderingSatisfies(topN.get(0).child().outputOrdering(), topN.get(0).sortOrder());
+    }
+
+    private static List<Long> userIds(List<Row> rows) {
+        return rows.stream().map(row -> row.getLong(0)).toList();
+    }
+
+    private static List<Long> amounts(List<Row> rows) {
+        return rows.stream().map(row -> row.getLong(1)).toList();
     }
 
     private static void assertAnswer(long[] expected, Row row) {

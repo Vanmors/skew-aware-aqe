@@ -44,7 +44,7 @@ Every builder receives the `SparkSession`, so a rule can read its settings
 |----------------------|--------------------------|------------------------------------------------------------------------|
 | `PrintStatisticsAQE` | query stage prep (AQE)   | prints statistics of the query stages it finds in the plan, plan is unchanged |
 | `RuntimeSkewJoin`    | query stage prep (AQE)   | strategy 1: splits skewed partitions of a sort-merge join, the number of pieces comes from a cost model (`cost`) or the `OptimizeSkewedJoin` formulas (`spark`) |
-| `HybridSkewJoin`     | query stage optimizer (AQE) | strategy 2: after coalescing, moves the pieces of split partitions of a skew sort-merge join to a `ShuffledHashJoin` that builds the small whole side: `Union(SMJ, SHJ)` over the same query stages. Skipped when the union could break an ordering someone relies on: the join ordering reaches the stage root (through `Project`/`Filter`, e.g. before a shuffle on another key or as the final stage), a logical `Sort` above the join was removed as redundant (`sortWithinPartitions` before `mapPartitions`, planned-write sort), or the stage writes files |
+| `HybridSkewJoin`     | query stage optimizer (AQE) | strategy 2: after coalescing, moves the pieces of split partitions of a skew sort-merge join to a `ShuffledHashJoin` that builds the small whole side: `Union(SMJ, SHJ)` over the same query stages. Skipped when the union could break an ordering someone relies on: the join ordering reaches the stage root (through `Project`/`Filter`, e.g. before a shuffle on another key or as the final stage), a logical `Sort` above the join was removed as redundant (`sortWithinPartitions` before `mapPartitions`, planned-write sort; a top-N `TakeOrderedAndProjectExec` sorts by itself and is rewritten), or the stage writes files |
 
 Registration is in `SkewExtensions`, which `Main` passes as `spark.sql.extensions`.
 
@@ -59,6 +59,10 @@ Settings of the skew rules (runtime SQL conf, prefix `spark.vanmors.skewJoin.`):
 | `log`              | `true`              | print the decisions of both rules                                        |
 | `hashJoin.enabled` | `false`             | `HybridSkewJoin` on/off, independent of `enabled` (works on top of the built-in skew join too) |
 | `hashBuildMaxSize` | `64MB`              | limit for the estimated peak memory of one hash table (`HashBuildEstimate`), the table cannot spill |
+
+`HybridSkewJoin` also reads the standard `spark.sql.shuffledHashJoinFactor` (default `3`, not a key of this project):
+pieces of a partition go to the hash join only if `factor * R <= smallest piece`, where R is the whole side to build,
+as `muchSmaller` in Spark planning. The factor stands for the time benefit, `hashBuildMaxSize` for the memory.
 
 ## Writing an extension in Java
 

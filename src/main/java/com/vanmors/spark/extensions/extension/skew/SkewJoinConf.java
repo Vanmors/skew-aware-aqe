@@ -91,7 +91,11 @@ public final class SkewJoinConf {
         return ((Number) conf.getConf(SQLConf$.MODULE$.ADVISORY_PARTITION_SIZE_IN_BYTES())).longValue();
     }
 
-    /** {@code spark.sql.shuffledHashJoinFactor}, по умолчанию 3: build-сторона во столько раз меньше потоковой. */
+    /**
+     * {@code spark.sql.shuffledHashJoinFactor}, по умолчанию 3: build-сторона во столько раз меньше потоковой.
+     * Штатная настройка Spark; стратегия 2 берёт её в условии {@code f * R <= наименьший кусок} (выгода по времени),
+     * память ограничивает {@link #hashBuildMaxSize()}.
+     */
     int hashJoinFactor() {
         return ((Number) conf.getConf(SQLConf$.MODULE$.SHUFFLE_HASH_JOIN_FACTOR())).intValue();
     }

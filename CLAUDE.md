@@ -54,7 +54,8 @@ Running `Main` / `ProfilingJob` outside surefire requires the `--add-opens` JVM 
   also refuses a stage where (1) the root loses its `outputOrdering` (join under `Project`/`Filter` before a shuffle
   on another key, a repartition, or as the final stage root: a stage optimizer rule cannot tell the final stage),
   (2) a physical ancestor of the SMJ links to a logical `Sort` over the join (`RemoveRedundantSorts` dropped a
-  `sortWithinPartitions` or planned-write sort, e.g. before `mapPartitions` or `write().partitionBy(key)`), or
+  `sortWithinPartitions` or planned-write sort, e.g. before `mapPartitions` or `write().partitionBy(key)`; the walk
+  stops at a `SortExec` or a top-N `TakeOrderedAndProjectExec`, which sort by themselves), or
   (3) the stage writes files (`WriteFilesExec`, `DataWritingCommandExec`; conservative). Relaxing (1) for two joins
   on different keys is a separate task.
 - `com.vanmors.spark.extensions.datagen`: synthetic `transactions ⋈ users` workload ported from DataSkewAnalysis.

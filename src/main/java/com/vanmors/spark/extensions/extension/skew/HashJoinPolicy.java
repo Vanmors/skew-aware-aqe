@@ -53,46 +53,92 @@ final class HashJoinPolicy {
         this.rightTotal = Arrays.stream(rightSizes).sum();
     }
 
-    /** The side that is not split is built. */
+    /** Decides and logs the decision; the side that is not split is built. */
     boolean useHash(final SplitPartition partition) {
+        final Decision decision = decide(partition);
+        settings.log("%s", decision.logLine());
+        return decision.hash();
+    }
+
+    private Decision decide(final SplitPartition partition) {
         final int j = partition.reducer();
-        if (partition.bothSides()) {
-            return reject(String.format(Locale.ROOT, "  partition %d split on both sides", j),
-                    "no whole side to build");
-        }
         final boolean buildRight = partition.splitsLeft();
         final long[] buildSizes = buildRight ? rightSizes : leftSizes;
         final long buildBytes = j < buildSizes.length ? buildSizes[j] : -1;
-        final String logPrefix = String.format(Locale.ROOT,
-                "  partition %d split on the %s into %d pieces (min %s), other side %s",
-                j, buildRight ? "left" : "right", partition.pieces(), Sizes.format(partition.minPieceSize()),
-                Sizes.format(buildBytes));
-
-        if (buildBytes < 0) {
-            return reject(logPrefix, "no map statistics for the partition");
+        final Optional<Decision> rejected = rejectWithoutStatistics(smj.joinType(), partition, buildBytes);
+        if (rejected.isPresent()) {
+            return rejected.get();
         }
-        if (!canHashPieces(smj.joinType(), buildRight)) {
-            return reject(logPrefix, "join type " + smj.joinType() + " cannot split the "
-                    + (buildRight ? "left side and build the right" : "right side and build the left") + " side");
-        }
+        final String details = details(partition, buildBytes);
         final long factor = settings.hashJoinFactor();
         if (factor * buildBytes > partition.minPieceSize()) {
-            return reject(logPrefix, factor + " x other side > smallest piece");
+            return Decision.sortMerge(details, factor + " x other side > smallest piece");
         }
         final Optional<BuildTable> table = buildTable(buildRight ? right : left, buildBytes,
                 buildRight ? rightTotal : leftTotal);
         if (table.isEmpty()) {
-            return reject(logPrefix, "no row count of the build stage");
+            return Decision.sortMerge(details, "no row count of the build stage");
         }
         final long limit = settings.hashBuildMaxSize();
-        final String logLine = String.format(Locale.ROOT, "%s; build rows %d x %d B, table %s, peak %s (limit %s)",
-                logPrefix, table.get().rows(), table.get().rowBytes(), Sizes.format(table.get().size()),
-                Sizes.format(table.get().peak()), Sizes.format(limit));
+        final String tableDetails = String.format(Locale.ROOT,
+                "%s; build rows %d x %d B, table %s, peak %s (limit %s)", details, table.get().rows(),
+                table.get().rowBytes(), Sizes.format(table.get().size()), Sizes.format(table.get().peak()),
+                Sizes.format(limit));
         if (table.get().peak() > limit) {
-            return reject(logLine, "peak exceeds the limit");
+            return Decision.sortMerge(tableDetails, "peak exceeds the limit");
         }
-        settings.log("%s -> hash join", logLine);
-        return true;
+        return Decision.hashJoin(tableDetails);
+    }
+
+    /**
+     * Checks that need neither the join statistics nor the settings.
+     *
+     * @param buildBytes size of the partition on the side to build, negative without map statistics
+     */
+    static Optional<Decision> rejectWithoutStatistics(final JoinType joinType, final SplitPartition partition,
+                                                      final long buildBytes) {
+        if (partition.bothSides()) {
+            return Optional.of(Decision.sortMerge(
+                    String.format(Locale.ROOT, "  partition %d split on both sides", partition.reducer()),
+                    "no whole side to build"));
+        }
+        final boolean buildRight = partition.splitsLeft();
+        if (buildBytes < 0) {
+            return Optional.of(Decision.sortMerge(details(partition, buildBytes),
+                    "no map statistics for the partition"));
+        }
+        if (!canHashPieces(joinType, buildRight)) {
+            return Optional.of(Decision.sortMerge(details(partition, buildBytes), "join type " + joinType
+                    + " cannot split the "
+                    + (buildRight ? "left side and build the right" : "right side and build the left") + " side"));
+        }
+        return Optional.empty();
+    }
+
+    private static String details(final SplitPartition partition, final long buildBytes) {
+        return String.format(Locale.ROOT, "  partition %d split on the %s into %d pieces (min %s), other side %s",
+                partition.reducer(), partition.splitsLeft() ? "left" : "right", partition.pieces(),
+                Sizes.format(partition.minPieceSize()), Sizes.format(buildBytes));
+    }
+
+    /**
+     * @param hash    the pieces go to the hash join
+     * @param details the partition and the numbers the decision is based on, for the log
+     * @param reason  why the partition stays in the sort-merge join, {@code null} for the hash join
+     */
+    record Decision(boolean hash, String details, String reason) {
+
+        static Decision hashJoin(final String details) {
+            return new Decision(true, details, null);
+        }
+
+        static Decision sortMerge(final String details, final String reason) {
+            return new Decision(false, details, reason);
+        }
+
+        String logLine() {
+            return hash ? details + " -> hash join" : details + " -> sort-merge join: " + reason;
+        }
     }
 
     /** The hash table of one build partition, rows estimated by its share of the stage bytes. */
@@ -116,11 +162,6 @@ final class HashJoinPolicy {
         long peak() {
             return HashBuildEstimate.peak(rows, rowBytes);
         }
-    }
-
-    private boolean reject(final String logPrefix, final String reason) {
-        settings.log("%s -> sort-merge join: %s", logPrefix, reason);
-        return false;
     }
 
     /**

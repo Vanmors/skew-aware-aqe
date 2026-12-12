@@ -12,6 +12,7 @@ import org.apache.spark.sql.catalyst.plans.logical.Sort;
 import org.apache.spark.sql.execution.ShufflePartitionSpec;
 import org.apache.spark.sql.execution.SortExec;
 import org.apache.spark.sql.execution.SparkPlan;
+import org.apache.spark.sql.execution.TakeOrderedAndProjectExec;
 import org.apache.spark.sql.execution.UnionExec;
 import org.apache.spark.sql.execution.adaptive.AQEShuffleReadExec;
 import org.apache.spark.sql.execution.adaptive.AQEShuffleReadExec$;
@@ -56,8 +57,9 @@ import java.util.function.Predicate;
  *   <li>a single integral join key ({@code LongHashedRelation});</li>
  *   <li>only partitions already split by the prep phase (an unsplit partition is coalesced with its neighbours and
  *   cannot be told apart);</li>
- *   <li>the union drops the SMJ key ordering, which {@code ValidateRequirements} does not check, so the rule refuses
- *   a stage that may rely on it. Three checks, each one only forbids a rewrite:
+ *   <li>the union drops the SMJ key ordering, which {@code ValidateRequirements} sees only for consumers declaring
+ *   {@code requiredChildOrdering}, so the rule refuses a stage that may rely on it. Three checks, each one only
+ *   forbids a rewrite:
  *   <ul>
  *     <li>the stage root keeps its {@code outputOrdering}. This excludes a join whose ordering reaches the root
  *     through order-preserving nodes such as {@code Project} or {@code Filter}: a join as the root of the final stage,
@@ -68,7 +70,8 @@ import java.util.function.Predicate;
  *     ({@link #reliesOnJoinOrdering}). {@code RemoveRedundantSorts} drops a {@code SortExec} whose child is already
  *     ordered (a {@code sortWithinPartitions} or the planned-write sort of {@code V1Writes} above the join); the
  *     consumer above it, e.g. {@code WriteFilesExec} or {@code MapPartitionsExec}, reports no ordering, so the root
- *     check passes, but it still expects sorted rows;</li>
+ *     check passes, but it still expects sorted rows. A top-N ({@code TakeOrderedAndProjectExec}) sorts its input
+ *     itself and is rewritten;</li>
  *     <li>the stage does not write files ({@link #writesFiles}), a second guard for the planned v1 write: it
  *     expects its input sorted by the dynamic partition columns and fails with {@code FileAlreadyExistsException}
  *     on unsorted input. This also refuses writes that would be safe;</li>
@@ -104,12 +107,14 @@ public final class HybridSkewJoin extends PhysicalRule {
      */
     static SparkPlan rewritePlan(final SparkPlan plan, final SkewJoinConf settings,
                                  final Predicate<SparkPlan> validator) {
-        final SparkPlan rewritten = transformUp(plan, node -> rewrite(node, plan, settings));
-        if (rewritten.fastEquals(plan)) {
+        if (writesFiles(plan)) {
+            if (hasSplitSkewJoin(plan)) {
+                settings.log("the stage writes files, skew join not rewritten");
+            }
             return plan;
         }
-        if (writesFiles(plan)) {
-            settings.log("the stage writes files, keeping the original plan");
+        final SparkPlan rewritten = transformUp(plan, node -> rewrite(node, plan, settings));
+        if (rewritten.fastEquals(plan)) {
             return plan;
         }
         if (!validator.test(rewritten)) {
@@ -136,6 +141,11 @@ public final class HybridSkewJoin extends PhysicalRule {
         return plan.exists(node -> node instanceof WriteFilesExecBase || node instanceof DataWritingCommandExec);
     }
 
+    private static boolean hasSplitSkewJoin(final SparkPlan plan) {
+        return plan.exists(node -> node instanceof SortMergeJoinExec smj && smj.isSkewJoin()
+                && smj.exists(read -> read instanceof AQEShuffleReadExec r && r.hasSkewedPartition()));
+    }
+
     /**
      * Whether a consumer in the stage may expect the SMJ ordering although it reports none: some physical ancestor
      * of the SMJ below the nearest {@code SortExec} links ({@code logicalLink}) to a logical plan with a {@code Sort}
@@ -147,7 +157,10 @@ public final class HybridSkewJoin extends PhysicalRule {
      * ({@code RemoveRedundantSorts.scala:40-45}), so the parent of the removed sort keeps a link to a logical tree
      * with the {@code Sort} over the join, e.g. {@code WriteFiles(Sort(Join))} or
      * {@code DeserializeToObject(Sort(Join))}. Both links come from one planning pass, so the join is found by
-     * reference. A remaining {@code SortExec} sorts its input itself, nodes above it do not depend on the join.
+     * reference. A remaining {@code SortExec} or a top-N {@code TakeOrderedAndProjectExec} sorts its input itself,
+     * nodes above it do not depend on the join. The top-N declares no {@code requiredChildOrdering} and reads
+     * {@code child.outputOrdering} at execution time ({@code limit.scala:310,322,348}): over the union it takes the
+     * ordered top rows of every partition instead of their prefix.
      * Refuses when a link is missing or the join is not found under it. A removed sort directly over the SMJ at the
      * stage root leaves no parent here; the root ordering check covers it.
      */
@@ -158,7 +171,7 @@ public final class HybridSkewJoin extends PhysicalRule {
         }
         final LogicalPlan join = smj.logicalLink().get();
         for (final SparkPlan ancestor : ancestors) {
-            if (ancestor instanceof SortExec) {
+            if (ancestor instanceof SortExec || ancestor instanceof TakeOrderedAndProjectExec) {
                 return false;
             }
             if (ancestor.logicalLink().isEmpty()) {
