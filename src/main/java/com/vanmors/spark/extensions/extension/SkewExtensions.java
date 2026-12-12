@@ -3,6 +3,7 @@ package com.vanmors.spark.extensions.extension;
 import com.vanmors.spark.extensions.api.ExtensionRegistry;
 import com.vanmors.spark.extensions.api.JavaExtensions;
 import com.vanmors.spark.extensions.api.PhysicalRule;
+import com.vanmors.spark.extensions.extension.skew.HybridSkewJoin;
 import com.vanmors.spark.extensions.extension.skew.RuntimeSkewJoin;
 import org.apache.spark.sql.catalyst.rules.Rule;
 import org.apache.spark.sql.execution.SparkPlan;
@@ -23,7 +24,10 @@ public class SkewExtensions extends JavaExtensions {
         registry
                 // AQE: runs before each query stage is created, after the built-in OptimizeSkewedJoin
                 .queryStagePrepRule(RuntimeSkewJoin::new)
-                .queryStagePrepRule(session -> new Switchable(new PrintStatisticsAQE(), PRINT_STATISTICS));
+                .queryStagePrepRule(session -> new Switchable(new PrintStatisticsAQE(), PRINT_STATISTICS))
+                // AQE: runs when a query stage is created, after CoalesceShufflePartitions glued the other partitions
+                // around the pieces; off unless spark.vanmors.skewJoin.hashJoin.enabled=true
+                .queryStageOptimizerRule(HybridSkewJoin::new);
     }
 
     /** Runs {@code delegate} only while the SQL conf flag {@code key} is true (default true). */

@@ -1,0 +1,565 @@
+package com.vanmors.spark.extensions.extension.skew;
+
+import com.vanmors.spark.extensions.api.ScalaInterop;
+import com.vanmors.spark.extensions.datagen.DataGenConfig;
+import com.vanmors.spark.extensions.datagen.KeyDistribution;
+import com.vanmors.spark.extensions.datagen.SyntheticDataGenerator;
+import com.vanmors.spark.extensions.extension.SkewExtensions;
+import org.apache.spark.api.java.function.MapPartitionsFunction;
+import org.apache.spark.sql.Dataset;
+import org.apache.spark.sql.Encoders;
+import org.apache.spark.sql.Row;
+import org.apache.spark.sql.SparkSession;
+import org.apache.spark.sql.catalyst.optimizer.BuildLeft$;
+import org.apache.spark.sql.catalyst.optimizer.BuildRight$;
+import org.apache.spark.sql.catalyst.plans.logical.Statistics;
+import org.apache.spark.sql.execution.CoalescedPartitionSpec;
+import org.apache.spark.sql.execution.InputAdapter;
+import org.apache.spark.sql.execution.PartialReducerPartitionSpec;
+import org.apache.spark.sql.execution.QueryExecution;
+import org.apache.spark.sql.execution.ShufflePartitionSpec;
+import org.apache.spark.sql.execution.SortExec;
+import org.apache.spark.sql.execution.SparkPlan;
+import org.apache.spark.sql.execution.UnionExec;
+import org.apache.spark.sql.execution.WholeStageCodegenExec;
+import org.apache.spark.sql.execution.adaptive.AQEShuffleReadExec;
+import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec;
+import org.apache.spark.sql.execution.adaptive.QueryStageExec;
+import org.apache.spark.sql.execution.adaptive.ShuffleQueryStageExec;
+import org.apache.spark.sql.execution.datasources.WriteFilesExec;
+import org.apache.spark.sql.execution.exchange.ShuffleExchangeExec;
+import org.apache.spark.sql.execution.exchange.ValidateRequirements;
+import org.apache.spark.sql.execution.joins.ShuffledHashJoinExec;
+import org.apache.spark.sql.execution.joins.SortMergeJoinExec;
+import org.apache.spark.sql.util.QueryExecutionListener;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.nio.file.Path;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Deque;
+import java.util.Iterator;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
+
+import static org.apache.spark.sql.functions.col;
+import static org.apache.spark.sql.functions.count;
+import static org.apache.spark.sql.functions.desc;
+import static org.apache.spark.sql.functions.hash;
+import static org.apache.spark.sql.functions.lit;
+import static org.apache.spark.sql.functions.pmod;
+import static org.apache.spark.sql.functions.sum;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * {@link HybridSkewJoin} on a local session: the prep phase splits the hot partition ({@link RuntimeSkewJoin}
+ * or the built-in skew join), the rule moves its pieces to a shuffled hash join.
+ */
+class HybridSkewJoinTest {
+
+    private static final int CORES = 4;
+    private static final int PARTITIONS = 50;
+    private static final long TRANSACTIONS = 400_000;
+    private static final long USERS = 100_000;
+
+    private static SparkSession spark;
+
+    @BeforeAll
+    static void startSpark() {
+        spark = SparkSession.builder()
+                .master("local[" + CORES + "]")
+                .appName("HybridSkewJoinTest")
+                .config("spark.ui.enabled", "false")
+                .config("spark.driver.host", "localhost")
+                .config("spark.sql.extensions", SkewExtensions.class.getName())
+                .config(SkewExtensions.PRINT_STATISTICS, "false")
+                .config("spark.sql.adaptive.enabled", "true")
+                .config("spark.sql.autoBroadcastJoinThreshold", "-1")
+                .config("spark.sql.shuffle.partitions", String.valueOf(PARTITIONS))
+                .getOrCreate();
+        spark.sparkContext().setLogLevel("WARN");
+    }
+
+    @AfterAll
+    static void stopSpark() {
+        spark.stop();
+    }
+
+    @BeforeEach
+    void resetConf() {
+        spark.conf().set("spark.sql.adaptive.skewJoin.enabled", "false");
+        spark.conf().unset("spark.sql.adaptive.skewJoin.skewedPartitionThresholdInBytes");
+        spark.conf().unset("spark.sql.adaptive.advisoryPartitionSizeInBytes");
+        spark.conf().set(SkewJoinConf.ENABLED, "true");
+        spark.conf().set(SkewJoinConf.MODE, SkewJoinConf.MODE_COST);
+        spark.conf().set(SkewJoinConf.MIN_PARTITION_SIZE, "0");
+        spark.conf().set(SkewJoinConf.HASH_JOIN_ENABLED, "true");
+        spark.conf().unset(SkewJoinConf.HASH_BUILD_MAX_SIZE);
+        spark.conf().set(SkewJoinConf.LOG, "false");
+    }
+
+    @Test
+    void apply_whenHotKeyAndSmallOppositePartition_joinsPiecesWithShuffledHashJoin() {
+        // Execution
+        SyntheticDataGenerator gen = generator(KeyDistribution.hotKeys(1, 0.8));
+        Dataset<Row> q = joinAggregate(gen.generateTransactions(8), gen.generateUsers(4), "inner");
+        Row row = q.collectAsList().get(0);
+
+        // Verification
+        assertAnswer(gen.expectedJoinAggregate(gen.generateTransactions(8)), row);
+        List<SparkPlan> nodes = nodes(q);
+        assertTrue(nodes.stream().anyMatch(UnionExec.class::isInstance), plan(q));
+        assertEquals(1, skewSortMergeJoins(nodes).size(), plan(q));
+        assertTrue(skewSortMergeJoins(nodes).get(0).logicalLink().isDefined());
+        assertHashJoinOverPieces(nodes, BuildRight$.MODULE$);
+        assertFalse(readsOf(skewSortMergeJoins(nodes).get(0)).stream().anyMatch(AQEShuffleReadExec::hasSkewedPartition),
+                plan(q));
+    }
+
+    @Test
+    void apply_whenDisabled_keepsSortMergeJoinOnly() {
+        // Execution
+        spark.conf().set(SkewJoinConf.HASH_JOIN_ENABLED, "false");
+        SyntheticDataGenerator gen = generator(KeyDistribution.hotKeys(1, 0.8));
+        Dataset<Row> q = joinAggregate(gen.generateTransactions(8), gen.generateUsers(4), "inner");
+        q.collectAsList();
+
+        // Verification
+        List<SparkPlan> nodes = nodes(q);
+        assertTrue(hashJoins(nodes).isEmpty(), plan(q));
+        assertEquals(1, skewSortMergeJoins(nodes).size(), plan(q));
+    }
+
+    @Test
+    void apply_whenEstimateExceedsLimit_keepsSortMergeJoin() {
+        // Execution
+        spark.conf().set(SkewJoinConf.HASH_BUILD_MAX_SIZE, "1KB");
+        SyntheticDataGenerator gen = generator(KeyDistribution.hotKeys(1, 0.8));
+        Dataset<Row> q = joinAggregate(gen.generateTransactions(8), gen.generateUsers(4), "inner");
+        Row row = q.collectAsList().get(0);
+
+        // Verification
+        assertAnswer(gen.expectedJoinAggregate(gen.generateTransactions(8)), row);
+        assertTrue(hashJoins(nodes(q)).isEmpty(), plan(q));
+        assertEquals(1, skewSortMergeJoins(nodes(q)).size(), plan(q));
+    }
+
+    @Test
+    void apply_whenBuiltInSkewJoin_joinsPiecesWithShuffledHashJoin() {
+        // Execution: variant B2, OptimizeSkewedJoin splits, RuntimeSkewJoin is off
+        spark.conf().set(SkewJoinConf.ENABLED, "false");
+        spark.conf().set("spark.sql.adaptive.skewJoin.enabled", "true");
+        spark.conf().set("spark.sql.adaptive.skewJoin.skewedPartitionThresholdInBytes", "100KB");
+        spark.conf().set("spark.sql.adaptive.advisoryPartitionSizeInBytes", "100KB");
+        SyntheticDataGenerator gen = generator(KeyDistribution.hotKeys(1, 0.8));
+        Dataset<Row> q = joinAggregate(gen.generateTransactions(8), gen.generateUsers(4), "inner");
+        Row row = q.collectAsList().get(0);
+
+        // Verification
+        assertAnswer(gen.expectedJoinAggregate(gen.generateTransactions(8)), row);
+        assertHashJoinOverPieces(nodes(q), BuildRight$.MODULE$);
+    }
+
+    @Test
+    void apply_whenBuiltInSkewJoinLeftOuterWithMissingKeys_keepsUnmatchedRows() {
+        // Execution: variant B2 on a left outer join, every third key is missing in users
+        spark.conf().set(SkewJoinConf.ENABLED, "false");
+        spark.conf().set("spark.sql.adaptive.skewJoin.enabled", "true");
+        spark.conf().set("spark.sql.adaptive.skewJoin.skewedPartitionThresholdInBytes", "100KB");
+        spark.conf().set("spark.sql.adaptive.advisoryPartitionSizeInBytes", "100KB");
+        SyntheticDataGenerator gen = generator(KeyDistribution.hotKeys(1, 0.8));
+        Dataset<Row> users = gen.generateUsers(4).filter("user_id % 3 != 0");
+        Dataset<Row> q = joinAggregate(gen.generateTransactions(8), users, "left_outer");
+        Row row = q.collectAsList().get(0);
+
+        // Verification
+        Row reference = gen.generateTransactions(8).agg(count(lit(1)), sum("amount")).first();
+        assertAnswer(new long[]{reference.getLong(0), reference.getLong(1)}, row);
+        assertHashJoinOverPieces(nodes(q), BuildRight$.MODULE$);
+    }
+
+    @Test
+    void apply_whenJoinIsSortedWithinPartitions_keepsSortMergeJoin() {
+        // Execution: RemoveRedundantSorts drops the sort over the join, the final stage relies on the SMJ ordering
+        SyntheticDataGenerator gen = generator(KeyDistribution.hotKeys(1, 0.8));
+        Dataset<Row> transactions = gen.generateTransactions(8);
+        Dataset<Row> users = gen.generateUsers(4);
+        Dataset<Row> q = transactions.join(users, transactions.col("user_id").equalTo(users.col("user_id")))
+                .sortWithinPartitions(transactions.col("user_id"));
+        List<Row> rows = q.collectAsList();
+
+        // Verification
+        assertEquals(TRANSACTIONS, rows.size());
+        List<SparkPlan> nodes = nodes(q);
+        assertTrue(nodes.stream().filter(SortExec.class::isInstance)
+                .noneMatch(sort -> localNodes(sort).stream().anyMatch(SortMergeJoinExec.class::isInstance)), plan(q));
+        assertTrue(nodes.stream().noneMatch(UnionExec.class::isInstance), plan(q));
+        assertTrue(hashJoins(nodes).isEmpty(), plan(q));
+        assertEquals(1, skewSortMergeJoins(nodes).size(), plan(q));
+    }
+
+    @Test
+    void apply_whenJoinIsWrittenPartitionedByKey_writesAllRows(@TempDir Path dir) throws Exception {
+        // Execution: V1Writes sorts the rows by user_id, RemoveRedundantSorts drops that sort over the SMJ; 1 000
+        // users keep the number of partition directories small
+        SyntheticDataGenerator gen = new SyntheticDataGenerator(spark,
+                new DataGenConfig(TRANSACTIONS, 1_000, KeyDistribution.hotKeys(1, 0.8)));
+        Dataset<Row> transactions = gen.generateTransactions(8);
+        Dataset<Row> users = gen.generateUsers(4);
+        String path = dir.resolve("out").toString();
+        PlanCapture writes = new PlanCapture();
+        spark.listenerManager().register(writes);
+        try {
+            transactions.join(users, transactions.col("user_id").equalTo(users.col("user_id")))
+                    .select(transactions.col("user_id"), transactions.col("amount"))
+                    .write().partitionBy("user_id").parquet(path);
+            spark.sparkContext().listenerBus().waitUntilEmpty();
+        } finally {
+            spark.listenerManager().unregister(writes);
+        }
+
+        // Verification
+        Row row = spark.read().parquet(path).agg(count(lit(1)), sum("amount")).first();
+        assertAnswer(gen.expectedJoinAggregate(gen.generateTransactions(8)), row);
+        List<SparkPlan> nodes = nodes(writes.single());
+        assertTrue(nodes.stream().anyMatch(WriteFilesExec.class::isInstance), writes.single().toString());
+        assertTrue(hashJoins(nodes).isEmpty(), writes.single().toString());
+        assertEquals(1, skewSortMergeJoins(nodes).size(), writes.single().toString());
+    }
+
+    @Test
+    void apply_whenMapPartitionsReadsSortedJoin_keepsOrdering() {
+        // Execution: RemoveRedundantSorts drops the sortWithinPartitions over the SMJ, MapPartitionsExec reports no
+        // ordering, so only the logical Sort above the join tells that the rows must stay sorted
+        SyntheticDataGenerator gen = generator(KeyDistribution.hotKeys(1, 0.8));
+        Dataset<Row> transactions = gen.generateTransactions(8);
+        Dataset<Row> users = gen.generateUsers(4);
+        Dataset<Long> q = transactions.join(users, transactions.col("user_id").equalTo(users.col("user_id")))
+                .select(transactions.col("user_id"), transactions.col("amount"))
+                .sortWithinPartitions("user_id")
+                .mapPartitions((MapPartitionsFunction<Row, Long>) HybridSkewJoinTest::rowsIfSorted, Encoders.LONG());
+        List<Long> rowsPerPartition = q.collectAsList();
+
+        // Verification
+        assertTrue(rowsPerPartition.stream().allMatch(rows -> rows >= 0), rowsPerPartition.toString());
+        assertEquals(TRANSACTIONS, rowsPerPartition.stream().mapToLong(Long::longValue).sum());
+        List<SparkPlan> nodes = nodes(q);
+        assertTrue(nodes.stream().filter(SortExec.class::isInstance)
+                .noneMatch(sort -> localNodes(sort).stream().anyMatch(SortMergeJoinExec.class::isInstance)), plan(q));
+        assertTrue(hashJoins(nodes).isEmpty(), plan(q));
+        assertEquals(1, skewSortMergeJoins(nodes).size(), plan(q));
+    }
+
+    @Test
+    void apply_whenSparkMode_joinsPiecesWithShuffledHashJoin() {
+        // Execution
+        spark.conf().set(SkewJoinConf.MODE, SkewJoinConf.MODE_SPARK);
+        spark.conf().set("spark.sql.adaptive.skewJoin.skewedPartitionThresholdInBytes", "100KB");
+        spark.conf().set("spark.sql.adaptive.advisoryPartitionSizeInBytes", "100KB");
+        SyntheticDataGenerator gen = generator(KeyDistribution.hotKeys(1, 0.8));
+        Dataset<Row> q = joinAggregate(gen.generateTransactions(8), gen.generateUsers(4), "inner");
+        Row row = q.collectAsList().get(0);
+
+        // Verification
+        assertAnswer(gen.expectedJoinAggregate(gen.generateTransactions(8)), row);
+        assertHashJoinOverPieces(nodes(q), BuildRight$.MODULE$);
+    }
+
+    @Test
+    void apply_whenLeftOuterWithMissingKeys_keepsUnmatchedRows() {
+        // Execution: every third key is missing in users; the key is unique there, so each transaction gives one row
+        SyntheticDataGenerator gen = generator(KeyDistribution.hotKeys(1, 0.8));
+        Dataset<Row> users = gen.generateUsers(4).filter("user_id % 3 != 0");
+        Dataset<Row> q = joinAggregate(gen.generateTransactions(8), users, "left_outer");
+        Row row = q.collectAsList().get(0);
+
+        // Verification
+        Row reference = gen.generateTransactions(8).agg(count(lit(1)), sum("amount")).first();
+        assertAnswer(new long[]{reference.getLong(0), reference.getLong(1)}, row);
+        assertHashJoinOverPieces(nodes(q), BuildRight$.MODULE$);
+    }
+
+    @Test
+    void apply_whenRightOuterSkewedOnRight_buildsLeftSide() {
+        // Execution: transactions on the right, only the right side may be split
+        SyntheticDataGenerator gen = generator(KeyDistribution.hotKeys(1, 0.8));
+        Dataset<Row> users = gen.generateUsers(4);
+        Dataset<Row> transactions = gen.generateTransactions(8);
+        Dataset<Row> q = users.join(transactions, users.col("user_id").equalTo(transactions.col("user_id")), "right_outer")
+                .agg(count(lit(1)).as("rows"), sum("amount").as("checksum"));
+        Row row = q.collectAsList().get(0);
+
+        // Verification
+        assertAnswer(gen.expectedJoinAggregate(gen.generateTransactions(8)), row);
+        assertEquals(TRANSACTIONS, row.getLong(0));
+        assertHashJoinOverPieces(nodes(q), BuildLeft$.MODULE$);
+    }
+
+    @Test
+    void apply_whenKeyIsString_keepsSortMergeJoin() {
+        // Execution
+        SyntheticDataGenerator gen = generator(KeyDistribution.hotKeys(1, 0.8));
+        Dataset<Row> transactions = gen.generateTransactions(8).withColumn("k", col("user_id").cast("string"));
+        Dataset<Row> users = gen.generateUsers(4).withColumn("k", col("user_id").cast("string"));
+        Dataset<Row> q = transactions.join(users, transactions.col("k").equalTo(users.col("k")))
+                .agg(count(lit(1)).as("rows"), sum("amount").as("checksum"));
+        Row row = q.collectAsList().get(0);
+
+        // Verification
+        assertAnswer(gen.expectedJoinAggregate(gen.generateTransactions(8)), row);
+        assertTrue(hashJoins(nodes(q)).isEmpty(), plan(q));
+        assertEquals(1, skewSortMergeJoins(nodes(q)).size(), plan(q));
+    }
+
+    @Test
+    void apply_whenKeysUniform_doesNotAddUnion() {
+        // Execution
+        SyntheticDataGenerator gen = generator(KeyDistribution.uniform());
+        Dataset<Row> q = joinAggregate(gen.generateTransactions(8), gen.generateUsers(4), "inner");
+        Row row = q.collectAsList().get(0);
+
+        // Verification
+        assertEquals(TRANSACTIONS, row.getLong(0));
+        List<SparkPlan> nodes = nodes(q);
+        assertTrue(nodes.stream().noneMatch(UnionExec.class::isInstance), plan(q));
+        assertTrue(hashJoins(nodes).isEmpty(), plan(q));
+    }
+
+    @Test
+    void apply_whenBothSidesSplit_keepsPartitionInSortMergeJoin() {
+        // Execution: users get ~100 000 extra keys that hash to the hot partition and match nothing, so the hot
+        // partition is big on both sides without a join explosion; spark mode splits both sides
+        spark.conf().set(SkewJoinConf.MODE, SkewJoinConf.MODE_SPARK);
+        spark.conf().set("spark.sql.adaptive.skewJoin.skewedPartitionThresholdInBytes", "100KB");
+        spark.conf().set("spark.sql.adaptive.advisoryPartitionSizeInBytes", "100KB");
+        SyntheticDataGenerator gen = generator(KeyDistribution.hotKeys(1, 0.8));
+        int hot = gen.generateTransactions(8)
+                .groupBy(pmod(hash(col("user_id")), lit(PARTITIONS)).as("p")).count()
+                .orderBy(desc("count")).first().getInt(0);
+        Dataset<Row> extra = spark.range(USERS, USERS + 5_000_000L, 1, 4).toDF("user_id")
+                .filter(pmod(hash(col("user_id")), lit(PARTITIONS)).equalTo(hot));
+        Dataset<Row> users = gen.generateUsers(4).select("user_id").union(extra);
+        Dataset<Row> q = joinAggregate(gen.generateTransactions(8), users, "inner");
+        Row row = q.collectAsList().get(0);
+
+        // Verification
+        assertAnswer(gen.expectedJoinAggregate(gen.generateTransactions(8)), row);
+        List<SparkPlan> nodes = nodes(q);
+        assertTrue(hashJoins(nodes).isEmpty(), plan(q));
+        SortMergeJoinExec smj = skewSortMergeJoins(nodes).get(0);
+        assertTrue(readsOf(smj).stream().allMatch(AQEShuffleReadExec::hasSkewedPartition), plan(q));
+    }
+
+    @Test
+    void apply_whenHotKey_buildSizeMatchesEstimate() {
+        // Execution
+        SyntheticDataGenerator gen = generator(KeyDistribution.hotKeys(1, 0.8));
+        Dataset<Row> q = joinAggregate(gen.generateTransactions(8), gen.generateUsers(4), "inner");
+        q.collectAsList();
+
+        // Verification: buildDataSize per task against the estimate from the runtime statistics of users (H6)
+        ShuffledHashJoinExec shj = hashJoins(nodes(q)).get(0);
+        AQEShuffleReadExec build = readsOf(shj.right()).get(0);
+        ShuffleQueryStageExec users = (ShuffleQueryStageExec) build.child();
+        int reducer = ((CoalescedPartitionSpec) build.partitionSpecs().head()).startReducerIndex();
+        long[] sizes = users.mapStats().get().bytesByPartitionId();
+        Statistics stats = users.getRuntimeStatistics();
+        long stageRows = stats.rowCount().get().longValue();
+        long rows = HashBuildEstimate.rowsOf(sizes[reducer], Arrays.stream(sizes).sum(), stageRows);
+        long rowBytes = HashBuildEstimate.rowBytesOf(stats.sizeInBytes().longValue(), stageRows);
+        long estimate = HashBuildEstimate.size(rows, rowBytes);
+        int tasks = build.partitionSpecs().size();
+        long perTask = shj.metrics().apply("buildDataSize").value() / tasks;
+        assertTrue(Math.abs(perTask - estimate) <= estimate / 10,
+                "buildDataSize per task " + perTask + ", estimate " + estimate);
+    }
+
+    @Test
+    void rewritePlan_whenValidationFails_returnsOriginalPlan() {
+        // Execution: the join stage plan of strategy 1 (partial aggregate over the join), before code generation
+        SparkPlan stagePlan = strategy1JoinStage();
+        SparkPlan rejected = HybridSkewJoin.rewritePlan(stagePlan, settings(), plan -> false);
+        SparkPlan accepted = HybridSkewJoin.rewritePlan(stagePlan, settings(), ValidateRequirements::validate);
+
+        // Verification
+        assertSame(stagePlan, rejected);
+        assertTrue(localNodes(accepted).stream().anyMatch(UnionExec.class::isInstance), accepted.toString());
+    }
+
+    @Test
+    void rewritePlan_whenRewritten_newJoinsKeepLogicalLinkOfOriginalJoin() {
+        // Execution
+        SparkPlan stagePlan = strategy1JoinStage();
+        SortMergeJoinExec original = skewSortMergeJoins(localNodes(stagePlan)).get(0);
+        SparkPlan rewritten = HybridSkewJoin.rewritePlan(stagePlan, settings(), ValidateRequirements::validate);
+
+        // Verification
+        List<SparkPlan> nodes = localNodes(rewritten);
+        assertTrue(original.logicalLink().isDefined());
+        assertSame(original.logicalLink().get(), hashJoins(nodes).get(0).logicalLink().get());
+        assertSame(original.logicalLink().get(), skewSortMergeJoins(nodes).get(0).logicalLink().get());
+    }
+
+    @Test
+    void rewritePlan_whenStageOutputIsOrderedByJoin_returnsOriginalPlan() {
+        // Execution: the join itself is the stage root, its output is sorted by the key, the union is not
+        SortMergeJoinExec join = (SortMergeJoinExec) localNodes(strategy1JoinStage()).stream()
+                .filter(SortMergeJoinExec.class::isInstance).findFirst().orElseThrow();
+        SparkPlan result = HybridSkewJoin.rewritePlan(join, settings(), ValidateRequirements::validate);
+
+        // Verification
+        assertSame(join, result);
+    }
+
+    // ------------------------------------------------------------------ helpers
+
+    /** Child of the exchange over the skew join of strategy 1, as the stage optimizer rules see it. */
+    private static SparkPlan strategy1JoinStage() {
+        spark.conf().set(SkewJoinConf.HASH_JOIN_ENABLED, "false");
+        SyntheticDataGenerator gen = generator(KeyDistribution.hotKeys(1, 0.8));
+        Dataset<Row> q = joinAggregate(gen.generateTransactions(8), gen.generateUsers(4), "inner");
+        q.collectAsList();
+        return nodes(q).stream()
+                .filter(ShuffleExchangeExec.class::isInstance)
+                .map(exchange -> withoutCodegen(((ShuffleExchangeExec) exchange).child()))
+                .filter(child -> !skewSortMergeJoins(localNodes(child)).isEmpty())
+                .findFirst().orElseThrow();
+    }
+
+    private static SkewJoinConf settings() {
+        return new SkewJoinConf(((org.apache.spark.sql.classic.SparkSession) spark).sessionState().conf(), spark,
+                "HybridSkewJoin");
+    }
+
+    private static SyntheticDataGenerator generator(KeyDistribution distribution) {
+        return new SyntheticDataGenerator(spark, new DataGenConfig(TRANSACTIONS, USERS, distribution));
+    }
+
+    private static Dataset<Row> joinAggregate(Dataset<Row> transactions, Dataset<Row> users, String joinType) {
+        return transactions.join(users, transactions.col("user_id").equalTo(users.col("user_id")), joinType)
+                .agg(count(lit(1)).as("rows"), sum("amount").as("checksum"));
+    }
+
+    private static void assertAnswer(long[] expected, Row row) {
+        assertEquals(expected[0], row.getLong(0));
+        assertEquals(expected[1], row.getLong(1));
+    }
+
+    /** One SHJ with {@code isSkewJoin}, the given build side and only pieces on the streamed side. */
+    private static void assertHashJoinOverPieces(List<SparkPlan> nodes, Object buildSide) {
+        List<ShuffledHashJoinExec> joins = hashJoins(nodes);
+        assertEquals(1, joins.size(), String.valueOf(nodes.get(0)));
+        ShuffledHashJoinExec shj = joins.get(0);
+        assertTrue(shj.isSkewJoin());
+        assertEquals(buildSide, shj.buildSide());
+        assertTrue(shj.logicalLink().isDefined());
+        SparkPlan streamed = buildSide == BuildRight$.MODULE$ ? shj.left() : shj.right();
+        List<ShufflePartitionSpec> specs = ScalaInterop.toJava(readsOf(streamed).get(0).partitionSpecs());
+        assertFalse(specs.isEmpty());
+        assertTrue(specs.stream().allMatch(PartialReducerPartitionSpec.class::isInstance), specs.toString());
+    }
+
+    /** Rows of the partition, negated when its first column is not sorted. */
+    private static Iterator<Long> rowsIfSorted(Iterator<Row> rows) {
+        long count = 0;
+        long previous = Long.MIN_VALUE;
+        boolean sorted = true;
+        while (rows.hasNext()) {
+            long key = rows.next().getLong(0);
+            sorted &= key >= previous;
+            previous = key;
+            count++;
+        }
+        return List.of(sorted ? count : -count).iterator();
+    }
+
+    /** Executed plans of the queries that finished while registered. */
+    private static final class PlanCapture implements QueryExecutionListener {
+        private final List<SparkPlan> plans = new CopyOnWriteArrayList<>();
+
+        @Override
+        public void onSuccess(String funcName, QueryExecution qe, long durationNs) {
+            plans.add(qe.executedPlan());
+        }
+
+        @Override
+        public void onFailure(String funcName, QueryExecution qe, Exception exception) {
+            plans.add(qe.executedPlan());
+        }
+
+        SparkPlan single() {
+            assertEquals(1, plans.size(), plans.toString());
+            return plans.get(0);
+        }
+    }
+
+    /** All nodes of the final plan, including the plans inside query stages. */
+    private static List<SparkPlan> nodes(Dataset<?> q) {
+        return nodes(((org.apache.spark.sql.classic.Dataset<?>) q).queryExecution().executedPlan());
+    }
+
+    private static List<SparkPlan> nodes(SparkPlan root) {
+        List<SparkPlan> nodes = new ArrayList<>();
+        Deque<SparkPlan> stack = new ArrayDeque<>(List.of(root));
+        while (!stack.isEmpty()) {
+            SparkPlan node = stack.pop();
+            nodes.add(node);
+            if (node instanceof AdaptiveSparkPlanExec adaptive) {
+                stack.push(adaptive.executedPlan());
+            } else if (node instanceof QueryStageExec stage) {
+                stack.push(stage.plan());
+            } else {
+                ScalaInterop.toJava(node.children()).forEach(stack::push);
+            }
+        }
+        return nodes;
+    }
+
+    private static List<ShuffledHashJoinExec> hashJoins(List<SparkPlan> nodes) {
+        return nodes.stream().filter(ShuffledHashJoinExec.class::isInstance).map(ShuffledHashJoinExec.class::cast).toList();
+    }
+
+    private static List<SortMergeJoinExec> skewSortMergeJoins(List<SparkPlan> nodes) {
+        return nodes.stream().filter(SortMergeJoinExec.class::isInstance).map(SortMergeJoinExec.class::cast)
+                .filter(SortMergeJoinExec::isSkewJoin).toList();
+    }
+
+    /** Nodes under {@code root} without entering the query stages. */
+    private static List<SparkPlan> localNodes(SparkPlan root) {
+        List<SparkPlan> nodes = new ArrayList<>();
+        Deque<SparkPlan> stack = new ArrayDeque<>(List.of(root));
+        while (!stack.isEmpty()) {
+            SparkPlan node = stack.pop();
+            nodes.add(node);
+            ScalaInterop.toJava(node.children()).forEach(stack::push);
+        }
+        return nodes;
+    }
+
+    private static List<AQEShuffleReadExec> readsOf(SparkPlan node) {
+        return localNodes(node).stream().filter(AQEShuffleReadExec.class::isInstance)
+                .map(AQEShuffleReadExec.class::cast).toList();
+    }
+
+    /** The plan as the stage optimizer rules see it: before {@code CollapseCodegenStages}. */
+    private static SparkPlan withoutCodegen(SparkPlan plan) {
+        return plan.transformUp(ScalaInterop.partial((SparkPlan node) -> {
+            if (node instanceof WholeStageCodegenExec codegen) {
+                return codegen.child();
+            }
+            return node instanceof InputAdapter adapter ? adapter.child() : null;
+        }));
+    }
+
+    private static String plan(Dataset<?> q) {
+        return ((org.apache.spark.sql.classic.Dataset<?>) q).queryExecution().executedPlan().toString();
+    }
+}

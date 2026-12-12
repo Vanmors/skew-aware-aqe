@@ -19,11 +19,16 @@ import java.util.concurrent.CopyOnWriteArrayList;
  */
 public class TaskMetricsListener extends SparkListener {
 
-    /** Одна завершённая задача. Память в байтах, время в миллисекундах. */
+    /**
+     * Одна завершённая задача. Память в байтах, время в миллисекундах.
+     * {@code peakExecutionMemory} - сумма явных отчётов операторов (сортировка, агрегат, broadcast hash join),
+     * хеш-таблицу {@code ShuffledHashJoin} она не видит; {@code peakOnHeapExecutionMemory} - пик памяти
+     * исполнения задачи в куче по {@code TaskMemoryManager}, видит всё.
+     */
     public record TaskRecord(int stageId, long taskId, boolean successful,
                              long durationMs, long runTimeMs, long gcTimeMs,
                              long peakExecutionMemory, long memorySpilled, long diskSpilled,
-                             long jvmHeapPeak, long shuffleReadBytes) {
+                             long jvmHeapPeak, long shuffleReadBytes, long peakOnHeapExecutionMemory) {
     }
 
     /** Одна завершённая (не пропущенная) стадия. */
@@ -47,7 +52,7 @@ public class TaskMetricsListener extends SparkListener {
                 taskEnd.stageId(), taskEnd.taskInfo().taskId(), taskEnd.taskInfo().successful(),
                 taskEnd.taskInfo().duration(), m.executorRunTime(), m.jvmGCTime(),
                 m.peakExecutionMemory(), m.memoryBytesSpilled(), m.diskBytesSpilled(), heap,
-                m.shuffleReadMetrics().totalBytesRead()));
+                m.shuffleReadMetrics().totalBytesRead(), m.peakOnHeapExecutionMemory()));
     }
 
     @Override

@@ -15,17 +15,19 @@ import org.apache.spark.sql.execution.joins.SortMergeJoinExec;
  * <p>
  * Шаги:
  * <ol>
- *   <li>найти join с готовой статистикой — {@link SkewJoinCandidate};</li>
- *   <li>решить для каждой партиции, резать ли и на какие куски — {@link SplitPolicy}
- *   ({@link CostSplitPolicy} — стратегия 1, {@link SparkSplitPolicy} — повтор штатного правила);</li>
- *   <li>собрать спецификации партиций обеих сторон — {@link SkewedPartitionSpecs};</li>
- *   <li>пересобрать join с {@code isSkewJoin = true} — здесь;</li>
- *   <li>проверить требования к распределению и при нарушении вернуть исходный план — здесь.</li>
+ *   <li>найти join с готовой статистикой - {@link SkewJoinCandidate};</li>
+ *   <li>решить для каждой партиции, резать ли и на какие куски - {@link SplitPolicy}
+ *   ({@link CostSplitPolicy} - стратегия 1, {@link SparkSplitPolicy} - повтор штатного правила);</li>
+ *   <li>собрать спецификации партиций обеих сторон - {@link SkewedPartitionSpecs};</li>
+ *   <li>пересобрать join с {@code isSkewJoin = true} - здесь;</li>
+ *   <li>проверить требования к распределению и при нарушении вернуть исходный план - здесь.</li>
  * </ol>
- * Настройки — {@link SkewJoinConf}. Join, уже помеченный {@code isSkewJoin} (например, штатным
+ * Настройки - {@link SkewJoinConf}. Join, уже помеченный {@code isSkewJoin} (например, штатным
  * {@code OptimizeSkewedJoin}), не трогается.
  */
 public class RuntimeSkewJoin extends PhysicalRule {
+
+    private static final String LOG_TAG = "RuntimeSkewJoin";
 
     private final SparkSession session;
 
@@ -35,7 +37,7 @@ public class RuntimeSkewJoin extends PhysicalRule {
 
     @Override
     public SparkPlan apply(final SparkPlan plan) {
-        final SkewJoinConf settings = new SkewJoinConf(conf(), session);
+        final SkewJoinConf settings = new SkewJoinConf(conf(), session, LOG_TAG);
         if (!settings.enabled()) {
             return plan;
         }
@@ -44,7 +46,7 @@ public class RuntimeSkewJoin extends PhysicalRule {
             return plan;
         }
         if (!ValidateRequirements.validate(optimized)) {
-            settings.log("новый план нарушает требования к распределению — откат к исходному");
+            settings.log("новый план нарушает требования к распределению - откат к исходному");
             return plan;
         }
         return optimized;

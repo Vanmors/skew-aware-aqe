@@ -125,6 +125,17 @@ public final class ExtensionRegistry {
     }
 
     /**
+     * Physical rule applied by adaptive query execution to the subtree of one query stage when the stage is
+     * created, after the built-in AQE stage rules ({@code CoalesceShufflePartitions},
+     * {@code OptimizeShuffleWithLocalRead}). Spark does not validate its result: the rule must keep the
+     * distribution requirements itself.
+     */
+    public ExtensionRegistry queryStageOptimizerRule(Function<SparkSession, Rule<SparkPlan>> builder) {
+        extensions.injectQueryStageOptimizerRule(builder::apply);
+        return this;
+    }
+
+    /**
      * Escape hatch for injection points not covered above (parser, table functions, ...).
      */
     public SparkSessionExtensions raw() {

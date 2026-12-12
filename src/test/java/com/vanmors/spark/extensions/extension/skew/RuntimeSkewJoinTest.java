@@ -59,6 +59,7 @@ class RuntimeSkewJoinTest {
         spark.conf().set(SkewJoinConf.ENABLED, "true");
         spark.conf().set(SkewJoinConf.MODE, SkewJoinConf.MODE_COST);
         spark.conf().set(SkewJoinConf.MIN_PARTITION_SIZE, "0");
+        spark.conf().set(SkewJoinConf.HASH_JOIN_ENABLED, "false");
         spark.conf().set(SkewJoinConf.LOG, "false");
     }
 
@@ -74,11 +75,12 @@ class RuntimeSkewJoinTest {
         assertEquals(expected[0], row.getLong(0));
         assertEquals(expected[1], row.getLong(1));
         assertTrue(finalPlan(q).contains("skew=true"), finalPlan(q));
+        assertFalse(finalPlan(q).contains("ShuffledHashJoin"), finalPlan(q));
     }
 
     @Test
     void apply_whenSparkMode_reproducesBuiltInSkewJoin() {
-        // Execution: настройки как у варианта B, но вместо OptimizeSkewedJoin — правило
+        // Execution: настройки как у варианта B, но вместо OptimizeSkewedJoin - правило
         spark.conf().set(SkewJoinConf.MODE, SkewJoinConf.MODE_SPARK);
         spark.conf().set("spark.sql.adaptive.skewJoin.skewedPartitionThresholdInBytes", "100KB");
         spark.conf().set("spark.sql.adaptive.advisoryPartitionSizeInBytes", "100KB");

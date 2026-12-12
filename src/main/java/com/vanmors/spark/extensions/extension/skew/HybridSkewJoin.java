@@ -1,0 +1,291 @@
+package com.vanmors.spark.extensions.extension.skew;
+
+import com.vanmors.spark.extensions.api.PhysicalRule;
+import com.vanmors.spark.extensions.api.ScalaInterop;
+import org.apache.spark.sql.SparkSession;
+import org.apache.spark.sql.catalyst.expressions.SortOrder$;
+import org.apache.spark.sql.catalyst.optimizer.BuildLeft$;
+import org.apache.spark.sql.catalyst.optimizer.BuildRight$;
+import org.apache.spark.sql.catalyst.optimizer.BuildSide;
+import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan;
+import org.apache.spark.sql.catalyst.plans.logical.Sort;
+import org.apache.spark.sql.execution.ShufflePartitionSpec;
+import org.apache.spark.sql.execution.SortExec;
+import org.apache.spark.sql.execution.SparkPlan;
+import org.apache.spark.sql.execution.UnionExec;
+import org.apache.spark.sql.execution.adaptive.AQEShuffleReadExec;
+import org.apache.spark.sql.execution.adaptive.AQEShuffleReadExec$;
+import org.apache.spark.sql.execution.adaptive.ShuffleQueryStageExec;
+import org.apache.spark.sql.execution.command.DataWritingCommandExec;
+import org.apache.spark.sql.execution.datasources.WriteFilesExecBase;
+import org.apache.spark.sql.execution.exchange.ValidateRequirements;
+import org.apache.spark.sql.execution.joins.ShuffledHashJoinExec;
+import org.apache.spark.sql.execution.joins.ShuffledHashJoinExec$;
+import org.apache.spark.sql.execution.joins.SortMergeJoinExec;
+import org.apache.spark.sql.types.IntegralType;
+
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Deque;
+import java.util.List;
+import java.util.function.Predicate;
+
+/**
+ * Strategy 2: pieces of split partitions of a skew sort-merge join are joined by a shuffled hash join that
+ * builds the small whole side, all other tasks stay in the sort-merge join:
+ * <pre>
+ *   SortMergeJoin(skew) over all tasks
+ *     =&gt; Union(SortMergeJoin(skew) over the other tasks, ShuffledHashJoin(skew) over the pieces)
+ * </pre>
+ * Both branches read the same shuffle query stages, every task of the original join runs exactly once in one
+ * of them. The rule works on top of any skew SMJ: the one built by {@link RuntimeSkewJoin} (modes {@code cost}
+ * and {@code spark}) or by the built-in {@code OptimizeSkewedJoin}.
+ * <p>
+ * It is a query stage optimizer rule, i.e. it runs after {@code CoalesceShufflePartitions}. In a prep rule the
+ * union breaks coalescing: {@code CoalesceShufflePartitions} treats each union branch as a group, asserts
+ * consecutive reducer indices ({@code ShufflePartitionsUtil.scala:178}) and keys the new specs by
+ * {@code stage.id} ({@code CoalesceShufflePartitions.scala:116}), which both branches share. Spark does not
+ * validate the result of this phase, so the rule validates the stage plan itself and keeps the original one
+ * when the check fails.
+ * <p>
+ * {@link HashJoinPolicy} decides which split partitions go to the hash join, {@link HybridBranches} distributes
+ * the tasks between the branches.
+ * <p>
+ * Limits:
+ * <ul>
+ *   <li>a single integral join key ({@code LongHashedRelation});</li>
+ *   <li>only partitions already split by the prep phase (an unsplit partition is coalesced with its neighbours and
+ *   cannot be told apart);</li>
+ *   <li>the union drops the SMJ key ordering, which {@code ValidateRequirements} does not check, so the rule refuses
+ *   a stage that may rely on it. Three checks, each one only forbids a rewrite:
+ *   <ul>
+ *     <li>the stage root keeps its {@code outputOrdering}. This excludes a join whose ordering reaches the root
+ *     through order-preserving nodes such as {@code Project} or {@code Filter}: a join as the root of the final stage,
+ *     or before a shuffle on another key (the first join of a query with two joins on different keys) or a
+ *     repartition. Only the final stage can need the ordering, but a stage optimizer rule is not told whether its
+ *     stage is final; relaxing this check for the two-join case is a separate task;</li>
+ *     <li>no logical {@code Sort} lies between the join and a physical ancestor of the SMJ in the stage
+ *     ({@link #reliesOnJoinOrdering}). {@code RemoveRedundantSorts} drops a {@code SortExec} whose child is already
+ *     ordered (a {@code sortWithinPartitions} or the planned-write sort of {@code V1Writes} above the join); the
+ *     consumer above it, e.g. {@code WriteFilesExec} or {@code MapPartitionsExec}, reports no ordering, so the root
+ *     check passes, but it still expects sorted rows;</li>
+ *     <li>the stage does not write files ({@link #writesFiles}), a second guard for the planned v1 write: it
+ *     expects its input sorted by the dynamic partition columns and fails with {@code FileAlreadyExistsException}
+ *     on unsorted input. This also refuses writes that would be safe;</li>
+ *   </ul>
+ *   a partial aggregate between the join and the root drops the ordering, so the usual join-then-aggregate stage is
+ *   rewritten;</li>
+ *   <li>the required distribution of the final stage root is not checked: {@code ValidateRequirements.validate}
+ *   runs without it, as in {@link RuntimeSkewJoin}; the union reports {@code UnknownPartitioning} like the original
+ *   skew SMJ.</li>
+ * </ul>
+ */
+public final class HybridSkewJoin extends PhysicalRule {
+
+    private static final String LOG_TAG = "HybridSkewJoin";
+
+    private final SparkSession session;
+
+    public HybridSkewJoin(final SparkSession session) {
+        this.session = session;
+    }
+
+    @Override
+    public SparkPlan apply(final SparkPlan plan) {
+        final SkewJoinConf settings = new SkewJoinConf(conf(), session, LOG_TAG);
+        if (!settings.hashJoinEnabled()) {
+            return plan;
+        }
+        return rewritePlan(plan, settings, ValidateRequirements::validate);
+    }
+
+    /**
+     * @param validator distribution check of the whole stage plan; the original plan is kept when it fails
+     */
+    static SparkPlan rewritePlan(final SparkPlan plan, final SkewJoinConf settings,
+                                 final Predicate<SparkPlan> validator) {
+        final SparkPlan rewritten = transformUp(plan, node -> rewrite(node, plan, settings));
+        if (rewritten.fastEquals(plan)) {
+            return plan;
+        }
+        if (writesFiles(plan)) {
+            settings.log("the stage writes files, keeping the original plan");
+            return plan;
+        }
+        if (!validator.test(rewritten)) {
+            settings.log("the new plan breaks distribution requirements, keeping the original plan");
+            return plan;
+        }
+        // The ordering matters only in the final stage (an exchange neither requires nor keeps its child ordering),
+        // but optimizeQueryStage passes isFinalStage only to its own AQEShuffleReadRule handling
+        // (AdaptiveSparkPlanExec.scala:160-183), so every stage is treated as possibly final.
+        if (!SortOrder$.MODULE$.orderingSatisfies(rewritten.outputOrdering(), plan.outputOrdering())) {
+            settings.log("the stage output loses its ordering, keeping the original plan");
+            return plan;
+        }
+        return rewritten;
+    }
+
+    /**
+     * A planned v1 write ({@code V1WriteCommand} with {@code plannedWrite.enabled}) runs inside the adaptive plan as
+     * {@code DataWritingCommandExec} over {@code WriteFilesExec} ({@code InsertAdaptiveSparkPlan.scala:56-58},
+     * {@code commands.scala:110}, {@code WriteFiles.scala:61}). V2 writes and unplanned v1 writes wrap the adaptive
+     * plan instead ({@code InsertAdaptiveSparkPlan.scala:55-58}) and never appear in a stage.
+     */
+    static boolean writesFiles(final SparkPlan plan) {
+        return plan.exists(node -> node instanceof WriteFilesExecBase || node instanceof DataWritingCommandExec);
+    }
+
+    /**
+     * Whether a consumer in the stage may expect the SMJ ordering although it reports none: some physical ancestor
+     * of the SMJ below the nearest {@code SortExec} links ({@code logicalLink}) to a logical plan with a {@code Sort}
+     * on the path down to the logical join of the SMJ.
+     * <p>
+     * The planner links every planned node to its logical node ({@code SparkStrategies.scala:84}), children planned
+     * by the same strategy inherit the link ({@code SparkPlan.scala:112-136}), and copies keep it
+     * ({@code TreeNode.scala:175}). {@code RemoveRedundantSorts} replaces a {@code SortExec} by its child
+     * ({@code RemoveRedundantSorts.scala:40-45}), so the parent of the removed sort keeps a link to a logical tree
+     * with the {@code Sort} over the join, e.g. {@code WriteFiles(Sort(Join))} or
+     * {@code DeserializeToObject(Sort(Join))}. Both links come from one planning pass, so the join is found by
+     * reference. A remaining {@code SortExec} sorts its input itself, nodes above it do not depend on the join.
+     * Refuses when a link is missing or the join is not found under it. A removed sort directly over the SMJ at the
+     * stage root leaves no parent here; the root ordering check covers it.
+     */
+    static boolean reliesOnJoinOrdering(final SparkPlan stage, final SortMergeJoinExec smj) {
+        final Deque<SparkPlan> ancestors = new ArrayDeque<>();
+        if (smj.logicalLink().isEmpty() || !findPath(stage, smj, ancestors)) {
+            return true;
+        }
+        final LogicalPlan join = smj.logicalLink().get();
+        for (final SparkPlan ancestor : ancestors) {
+            if (ancestor instanceof SortExec) {
+                return false;
+            }
+            if (ancestor.logicalLink().isEmpty()) {
+                return true;
+            }
+            final Boolean sorted = sortOnPath(ancestor.logicalLink().get(), join);
+            if (sorted == null || sorted) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Pushes the ancestors of {@code target} onto {@code path}, the nearest one first. */
+    private static boolean findPath(final SparkPlan node, final SparkPlan target, final Deque<SparkPlan> path) {
+        if (node == target) {
+            return true;
+        }
+        path.push(node);
+        for (final SparkPlan child : ScalaInterop.toJava(node.children())) {
+            if (findPath(child, target, path)) {
+                return true;
+            }
+        }
+        path.pop();
+        return false;
+    }
+
+    /** @return {@code null} if {@code join} is not under {@code node}, else whether a {@code Sort} is above it */
+    private static Boolean sortOnPath(final LogicalPlan node, final LogicalPlan join) {
+        if (node == join) {
+            return false;
+        }
+        for (final LogicalPlan child : ScalaInterop.toJava(node.children())) {
+            final Boolean below = sortOnPath(child, join);
+            if (below != null) {
+                return below || node instanceof Sort;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * @return the new subtree or {@code null} if the node is not a skew SMJ with pieces to move
+     */
+    private static SparkPlan rewrite(final SparkPlan node, final SparkPlan stage, final SkewJoinConf settings) {
+        if (!(node instanceof SortMergeJoinExec smj
+                && smj.isSkewJoin()
+                && smj.left() instanceof SortExec ls
+                && ls.child() instanceof AQEShuffleReadExec lr && lr.child() instanceof ShuffleQueryStageExec left
+                && smj.right() instanceof SortExec rs
+                && rs.child() instanceof AQEShuffleReadExec rr && rr.child() instanceof ShuffleQueryStageExec right
+                && left.mapStats().isDefined() && right.mapStats().isDefined()
+                && (lr.hasSkewedPartition() || rr.hasSkewedPartition()))) {
+            return null;
+        }
+        final List<ShufflePartitionSpec> leftSpecs = ScalaInterop.toJava(lr.partitionSpecs());
+        final List<ShufflePartitionSpec> rightSpecs = ScalaInterop.toJava(rr.partitionSpecs());
+        if (leftSpecs.size() != rightSpecs.size()) {
+            return null;
+        }
+        if (!hasSingleIntegralKey(smj)) {
+            settings.log("SMJ %s on %s: hash join needs a single integral key, skipped",
+                    smj.joinType(), smj.leftKeys().mkString(", "));
+            return null;
+        }
+        if (reliesOnJoinOrdering(stage, smj)) {
+            settings.log("SMJ %s: a consumer in the stage relies on the join ordering, skipped", smj.joinType());
+            return null;
+        }
+
+        final HashJoinPolicy policy = new HashJoinPolicy(smj, left, right, settings);
+        final HybridBranches branches = HybridBranches.of(leftSpecs, rightSpecs, policy::useHash);
+        settings.log("SMJ %s, %d tasks: sort-merge %d, hash build right %d, hash build left %d",
+                smj.joinType(), leftSpecs.size(), branches.sortMerge().size(),
+                branches.buildRight().size(), branches.buildLeft().size());
+        if (!branches.hasHashJoin()) {
+            return null;
+        }
+
+        final List<SparkPlan> children = new ArrayList<>();
+        if (!branches.sortMerge().isEmpty()) {
+            children.add(sortMergeJoin(smj, ls, left, rs, right, branches.sortMerge()));
+        }
+        if (!branches.buildRight().isEmpty()) {
+            children.add(hashJoin(smj, BuildRight$.MODULE$, left, right, branches.buildRight()));
+        }
+        if (!branches.buildLeft().isEmpty()) {
+            children.add(hashJoin(smj, BuildLeft$.MODULE$, left, right, branches.buildLeft()));
+        }
+        return children.size() == 1 ? children.get(0) : new UnionExec(ScalaInterop.toScala(children));
+    }
+
+    private static boolean hasSingleIntegralKey(final SortMergeJoinExec smj) {
+        return smj.leftKeys().size() == 1
+                && smj.leftKeys().head().dataType() instanceof IntegralType
+                && smj.rightKeys().head().dataType() instanceof IntegralType;
+    }
+
+    private static SparkPlan sortMergeJoin(final SortMergeJoinExec smj,
+                                           final SortExec leftSort, final ShuffleQueryStageExec left,
+                                           final SortExec rightSort, final ShuffleQueryStageExec right,
+                                           final JoinReadSpecs specs) {
+        final SortMergeJoinExec join = new SortMergeJoinExec(smj.leftKeys(), smj.rightKeys(), smj.joinType(),
+                smj.condition(),
+                withChild(leftSort, read(left, specs.left())),
+                withChild(rightSort, read(right, specs.right())),
+                true);
+        join.copyTagsFrom(smj);
+        return join;
+    }
+
+    private static SparkPlan hashJoin(final SortMergeJoinExec smj, final BuildSide buildSide,
+                                      final ShuffleQueryStageExec left, final ShuffleQueryStageExec right,
+                                      final JoinReadSpecs specs) {
+        final ShuffledHashJoinExec join = ShuffledHashJoinExec$.MODULE$.apply(smj.leftKeys(), smj.rightKeys(),
+                smj.joinType(), buildSide, smj.condition(),
+                read(left, specs.left()), read(right, specs.right()), true);
+        join.copyTagsFrom(smj);
+        return join;
+    }
+
+    private static AQEShuffleReadExec read(final ShuffleQueryStageExec stage, final List<ShufflePartitionSpec> specs) {
+        return AQEShuffleReadExec$.MODULE$.apply(stage, ScalaInterop.toScala(specs));
+    }
+
+    private static SortExec withChild(final SortExec sort, final SparkPlan child) {
+        return new SortExec(sort.sortOrder(), sort.global(), child, sort.testSpillFrequency());
+    }
+}

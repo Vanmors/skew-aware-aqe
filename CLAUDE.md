@@ -26,28 +26,46 @@ Running `Main` / `ProfilingJob` outside surefire requires the `--add-opens` JVM 
   - `JavaExtensions` is the entry point (`SparkSessionExtensionsProvider`); subclasses implement `register(ExtensionRegistry)`.
   - `ExtensionRegistry` is a fluent wrapper, one method per injection point. `physicalRule` is registered via
     `injectColumnar` (pre-columnar transitions) because that is the only physical hook that runs without AQE;
-    `queryStagePrepRule` runs only under AQE. `raw()` exposes the underlying `SparkSessionExtensions`.
+    `queryStagePrepRule` runs only under AQE; `queryStageOptimizerRule` runs under AQE on the subtree of one new
+    stage after `CoalesceShufflePartitions`, and Spark does not validate its result. `raw()` exposes the underlying
+    `SparkSessionExtensions`.
   - `LogicalRule` / `PhysicalRule` wrap Scala `transform*` methods; the rewrite function returns `null` for
     "no change" (needed for idempotence in fixed-point optimizer batches).
   - `JavaStrategy`: override `planNode`, return an empty list for nodes it does not handle.
   - `ScalaInterop`: `Seq`/`List`, `Option`, Java function to `PartialFunction` conversions.
 - `com.vanmors.spark.extensions.extension`: `SkewExtensions` registers `RuntimeSkewJoin` and `PrintStatisticsAQE` as
-  `queryStagePrepRule`s (`spark.vanmors.printStatistics=false` disables the latter); it is what `Main` passes as
-  `spark.sql.extensions`.
-- `com.vanmors.spark.extensions.extension.skew`: runtime skew join rule (strategy 1).
+  `queryStagePrepRule`s (`spark.vanmors.printStatistics=false` disables the latter) and `HybridSkewJoin` as a
+  `queryStageOptimizerRule`; it is what `Main` passes as `spark.sql.extensions`.
+- `com.vanmors.spark.extensions.extension.skew`: runtime skew join rules (strategies 1 and 2).
   `RuntimeSkewJoin` (rule: match -> decide -> build specs -> rewrite SMJ with `isSkewJoin=true` -> `ValidateRequirements`,
   revert on failure), `SkewJoinCandidate` (SMJ over two materialized `ShuffleQueryStageExec`), `SplitPolicy` with
   `CostSplitPolicy` (strategy 1, uses `CostModel`: k = argmin max((W + (k-1)R)/C, S/k + R), k = 1 means no split) and
   `SparkSplitPolicy` (reproduces `OptimizeSkewedJoin`, check D = B), `SkewedPartitionSpecs` (Coalesced/PartialReducer
-  specs, cartesian product of pieces), `SkewJoinConf` (`spark.vanmors.skewJoin.enabled|mode|cores|minPartitionSize|log`),
-  `Sizes`. Joins already marked `isSkewJoin` are skipped.
+  specs, cartesian product of pieces), `SkewJoinConf` (`spark.vanmors.skewJoin.enabled|mode|cores|minPartitionSize|log|
+  hashJoin.enabled|hashBuildMaxSize`), `Sizes`. Joins already marked `isSkewJoin` are skipped.
+  Strategy 2: `HybridSkewJoin` (stage optimizer rule, off by default: `hashJoin.enabled=false`) takes a skew SMJ
+  (from `RuntimeSkewJoin` or the built-in `OptimizeSkewedJoin`) on a single integral key (`hasSingleIntegralKey`)
+  after coalescing and returns `Union(SMJ(skew) over the other tasks, ShuffledHashJoin(skew) over the pieces)`;
+  `HashJoinPolicy` (counterpart of `CostSplitPolicy`) decides per `SplitPartition` whether its pieces go to the hash
+  join (split side allowed by `canSplit*`, `shuffledHashJoinFactor`, `HashBuildEstimate` of the `LongToUnsafeRowMap`
+  memory from the build stage runtime statistics against `hashBuildMaxSize`, 64MB); `HybridBranches` distributes the
+  read specs into immutable `JoinReadSpecs` per branch (only partitions split on one side). The rule
+  validates the stage plan itself and keeps it unchanged on failure. The union drops the SMJ ordering, so the rule
+  also refuses a stage where (1) the root loses its `outputOrdering` (join under `Project`/`Filter` before a shuffle
+  on another key, a repartition, or as the final stage root: a stage optimizer rule cannot tell the final stage),
+  (2) a physical ancestor of the SMJ links to a logical `Sort` over the join (`RemoveRedundantSorts` dropped a
+  `sortWithinPartitions` or planned-write sort, e.g. before `mapPartitions` or `write().partitionBy(key)`), or
+  (3) the stage writes files (`WriteFilesExec`, `DataWritingCommandExec`; conservative). Relaxing (1) for two joins
+  on different keys is a separate task.
 - `com.vanmors.spark.extensions.datagen`: synthetic `transactions ⋈ users` workload ported from DataSkewAnalysis.
   `KeyDistribution`: `zipf(s)`, `pareto(alpha)`, `hotKeys(k, total)`, `uniform()`; `DimensionDuplicates` repeats the
   top-k keys `copies` times in `users` (many-to-many). Values depend only on `DataGenConfig` (seed per row), not on
   partitioning. `amount` is a long, so `expectedJoinAggregate` gives an exact reference without a join.
   `Main` and `SkewJoinBenchmark` use Zipf s=1.2 on 2M rows by default (top-1 key ~19%).
-- `com.vanmors.spark.extensions.bench`: `SkewJoinBenchmark` reruns the `Main` query under AQE configs A/B/C in one session
-  and writes per-run CSV plus a median summary; `TaskMetricsListener` collects task time, GC time, peak memory, spill.
+- `com.vanmors.spark.extensions.bench`: `SkewJoinBenchmark` reruns the `Main` query under AQE configs A-E (default set)
+  and E2 (strategy 2), B2 (built-in split + hash), F (whole join as SHJ via `maxShuffledHashJoinLocalMapThreshold`) in one
+  session and writes per-run CSV plus a median summary; `TaskMetricsListener` collects task time, GC time, peak memory
+  (`peakExecutionMemory` and `peakOnHeapExecutionMemory`: only the latter sees the SHJ hash table), spill.
 - `com.vanmors.spark.profiling.ProfilingJob`: standalone local workload without the extensions, used by `profiling/profile.sh`.
 
 Spark/Scala versions in `pom.xml` must match the docker image in `docker-compose.yml`.
@@ -60,7 +78,12 @@ Spark/Scala versions in `pom.xml` must match the docker image in `docker-compose
 - Scala sources are not supported: there is no `scala-maven-plugin` in the build.
 - Comments and Javadoc in new code are in English. Older classes (e.g. `extension.skew`) still have Russian
   Javadoc; do not mix languages inside one class.
-- Git: only the user commits. Changes are left in the working tree (staged only inside `task-workflow`).
+- Git: only the user commits. Changes are left in the working tree (staged only inside `research-dev` / `task-workflow`).
+- Workflow: tasks are done with the local project skill `/research-dev` (`.claude/skills/research-dev/SKILL.md`):
+  the main session orchestrates role agents (Researcher, Developer, Reviewer, Tester, Experimenter, Writer) that
+  communicate through `.claude/tasks/<task>/`. Current state and the task queue: `HANDOFF-2026-12.md` §7.
+- Explaining to the user (in Russian): simply, always with ASCII illustrations, re-explaining basic Spark terms
+  (stage, task, partition, shuffle, AQE phases); `File.scala:line` references at the end of a paragraph.
 
 ## Context
 

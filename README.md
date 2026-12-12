@@ -33,6 +33,7 @@ SQL text ──parser──► unresolved plan ──analyzer──► analyzed 
 | Planner          | `plannerStrategy`                | `injectPlannerStrategy`             | `SparkStrategy`                                 |
 | Physical         | `physicalRule`                   | `injectColumnar`                    | `Rule<SparkPlan>`                               |
 | Physical (AQE)   | `queryStagePrepRule`             | `injectQueryStagePrepRule`          | `Rule<SparkPlan>`                               |
+| Physical (AQE, stage) | `queryStageOptimizerRule`   | `injectQueryStageOptimizerRule`     | `Rule<SparkPlan>`                               |
 
 Every builder receives the `SparkSession`, so a rule can read its settings
 (`session.conf().get(...)`) when it runs.
@@ -42,8 +43,22 @@ Every builder receives the `SparkSession`, so a rule can read its settings
 | Class                | Kind                     | Effect                                                                 |
 |----------------------|--------------------------|------------------------------------------------------------------------|
 | `PrintStatisticsAQE` | query stage prep (AQE)   | prints statistics of the query stages it finds in the plan, plan is unchanged |
+| `RuntimeSkewJoin`    | query stage prep (AQE)   | strategy 1: splits skewed partitions of a sort-merge join, the number of pieces comes from a cost model (`cost`) or the `OptimizeSkewedJoin` formulas (`spark`) |
+| `HybridSkewJoin`     | query stage optimizer (AQE) | strategy 2: after coalescing, moves the pieces of split partitions of a skew sort-merge join to a `ShuffledHashJoin` that builds the small whole side: `Union(SMJ, SHJ)` over the same query stages. Skipped when the union could break an ordering someone relies on: the join ordering reaches the stage root (through `Project`/`Filter`, e.g. before a shuffle on another key or as the final stage), a logical `Sort` above the join was removed as redundant (`sortWithinPartitions` before `mapPartitions`, planned-write sort), or the stage writes files |
 
 Registration is in `SkewExtensions`, which `Main` passes as `spark.sql.extensions`.
+
+Settings of the skew rules (runtime SQL conf, prefix `spark.vanmors.skewJoin.`):
+
+| Key                | Default             | Meaning                                                                  |
+|--------------------|---------------------|--------------------------------------------------------------------------|
+| `enabled`          | `true`              | `RuntimeSkewJoin` on/off                                                 |
+| `mode`             | `cost`              | `cost` (strategy 1) or `spark` (reproduces `OptimizeSkewedJoin`)         |
+| `cores`            | `defaultParallelism`| C in the cost model                                                      |
+| `minPartitionSize` | `1MB`               | smaller partitions are not split                                         |
+| `log`              | `true`              | print the decisions of both rules                                        |
+| `hashJoin.enabled` | `false`             | `HybridSkewJoin` on/off, independent of `enabled` (works on top of the built-in skew join too) |
+| `hashBuildMaxSize` | `64MB`              | limit for the estimated peak memory of one hash table (`HashBuildEstimate`), the table cannot spill |
 
 ## Writing an extension in Java
 
@@ -130,12 +145,19 @@ This works the same way as a logical rule, but on `SparkPlan` nodes (`RangeExec`
 - **Built-in rules run first.** The "User Provided Optimizers" batch is near the end of the optimizer, so
   constant folding is already done (`cast(1 as bigint)` is `1L`). Built-in simplifications may also change the
   query before your rule sees it. For example, `rand() < 2` is folded to `true`.
-- **AQE-only hooks.** `queryStagePrepRule` and `injectQueryStageOptimizerRule` run only when adaptive query
+- **AQE-only hooks.** `queryStagePrepRule` and `queryStageOptimizerRule` run only when adaptive query
   execution applies, which requires an exchange or a subquery in the plan. For a rule that must always run, use
   `physicalRule` (a `ColumnarRule`).
 - **Physical rules run after `EnsureRequirements`.** Exchanges and sorts are already in place. A rewrite must not
   weaken `outputPartitioning` or `outputOrdering`. Reducing to one partition is safe, because `SinglePartition`
   satisfies any distribution.
+- **A `queryStageOptimizerRule` result is not validated by AQE.** Spark checks distribution requirements after
+  its own `AQEShuffleReadRule`s only. A custom stage rule must call `ValidateRequirements.validate` itself and
+  return the original plan when it fails.
+- **No `UnionExec` over the same query stage in a prep rule.** `CoalesceShufflePartitions` treats each union
+  branch as a separate group, asserts consecutive reducer indices (`ShufflePartitionsUtil.scala:178`) and keys
+  the new read specs by stage id, which both branches share. Build such a union in a `queryStageOptimizerRule`,
+  after coalescing.
 - **Strategies are consulted before the built-in ones.** Return an empty list for nodes you don't handle,
   otherwise you replace Spark's planning for them.
 
