@@ -26,23 +26,13 @@ public final class SkewJoinConf {
     public static final String MIN_PARTITION_SIZE = PREFIX + "minPartitionSize";
     /** Печатать решения правила. По умолчанию true. */
     public static final String LOG = PREFIX + "log";
-    /**
-     * Стратегия 2: куски перекошенных партиций соединяются hash join ({@code HybridSkewJoin}). По умолчанию false.
-     * Не зависит от {@link #ENABLED}: работает поверх любого разрезания, в том числе штатного.
-     */
+    /** Стратегия 2 ({@code HybridSkewJoin}), поверх любого разрезания, в том числе штатного. По умолчанию false. */
     public static final String HASH_JOIN_ENABLED = PREFIX + "hashJoin.enabled";
     /** Предел оценки памяти хеш-таблицы одной задачи ({@code HashBuildEstimate#peak}). По умолчанию 64MB. */
     public static final String HASH_BUILD_MAX_SIZE = PREFIX + "hashBuildMaxSize";
-    /**
-     * Где стратегия 2 ставит {@code Union}: {@value #UNION_LIFTED} (по умолчанию) - над цепочкой
-     * {@code Project}/{@code Filter}/частичного {@code HashAggregate}, повторённой в каждой ветке ({@code UnionLift});
-     * {@value #UNION_JOIN} - прямо над join (прежнее поведение, контроль в эксперименте).
-     */
+    /** Где стратегия 2 ставит {@code Union}: {@value #UNION_LIFTED} (по умолчанию, {@code UnionLift}) или {@value #UNION_JOIN}. */
     public static final String UNION_POSITION = PREFIX + "hashJoin.unionPosition";
-    /**
-     * Модель времени стратегии 1: {@value #COST_MODEL_BOUND} (по умолчанию) - нижняя граница {@code CostModel};
-     * {@value #COST_MODEL_WAVES} - списочное планирование задач после склейки ({@code WaveSplitPolicy}).
-     */
+    /** Модель времени стратегии 1: {@value #COST_MODEL_BOUND} (по умолчанию) или {@value #COST_MODEL_WAVES}. */
     public static final String COST_MODEL = PREFIX + "costModel";
 
     public static final String MODE_COST = "cost";
@@ -116,11 +106,7 @@ public final class SkewJoinConf {
         return ((Number) conf.getConf(SQLConf$.MODULE$.ADVISORY_PARTITION_SIZE_IN_BYTES())).longValue();
     }
 
-    /**
-     * {@code spark.sql.shuffledHashJoinFactor}, по умолчанию 3: build-сторона во столько раз меньше потоковой.
-     * Штатная настройка Spark; стратегия 2 берёт её в условии {@code f * R <= наименьший кусок} (выгода по времени),
-     * память ограничивает {@link #hashBuildMaxSize()}.
-     */
+    /** {@code spark.sql.shuffledHashJoinFactor}, по умолчанию 3: условие {@code f * R <= наименьший кусок}. */
     public int hashJoinFactor() {
         return ((Number) conf.getConf(SQLConf$.MODULE$.SHUFFLE_HASH_JOIN_FACTOR())).intValue();
     }
@@ -130,11 +116,7 @@ public final class SkewJoinConf {
         return conf.coalesceShufflePartitionsEnabled();
     }
 
-    /**
-     * {@code minNumPartitions} склейки, как {@code CoalesceShufflePartitions.scala:59-69}: {@code minPartitionNum},
-     * иначе {@code defaultParallelism} при {@code parallelismFirst}, иначе 1. Это не {@link #cores()}: C модели и
-     * цель склейки - разные величины.
-     */
+    /** {@code minNumPartitions} склейки, как {@code CoalesceShufflePartitions.scala:59-69}; не то же, что {@link #cores()}. */
     public int coalesceMinNumPartitions() {
         final Option<?> configured = (Option<?>) conf.getConf(SQLConf$.MODULE$.COALESCE_PARTITIONS_MIN_PARTITION_NUM());
         if (configured.isDefined()) {

@@ -1,19 +1,9 @@
 package com.vanmors.spark.extensions.extension.skew.model;
 
 /**
- * Память хеш-таблицы, которую {@code ShuffledHashJoinExec} строит в одной задаче, для одного ключа типа long
- * ({@code LongHashedRelation} над {@code LongToUnsafeRowMap}, Spark 4.1.3 {@code HashedRelation.scala}).
- * <ul>
- *   <li>индекс: {@code long[]}, начинается со 128 слотов и удваивается, пока {@code keys * 4 > length}
- *   ({@code updateIndex}, {@code growArray}, строки 806-815, 842-859);</li>
- *   <li>страница: {@code long[]}, начинается с 1 MiB и удваивается, пока не вмещает все строки, каждая строка плюс
- *   8-байтовый указатель ({@code init}, {@code grow}, строки 595-605, 824-840);</li>
- *   <li>{@link #size} равен {@code estimatedSize}, то есть метрике {@code buildDataSize} одной задачи
- *   ({@code getTotalMemoryConsumption}, строка 619).</li>
- * </ul>
- * Индекс зависит от числа различных ключей, страница - от числа строк; обе оцениваются по строкам, что даёт
- * верхнюю границу, когда у build-стороны есть повторяющиеся ключи. Другие типы ключей используют
- * {@code BytesToBytesMap} со страницей до 64 MiB, эта оценка их не покрывает. Чистые функции без Spark.
+ * Память хеш-таблицы {@code LongToUnsafeRowMap}, которую {@code ShuffledHashJoinExec} строит в одной задаче для
+ * ключа типа long; {@link #size} равен метрике {@code buildDataSize}. Устройство таблицы и что оценка не учитывает -
+ * {@code docs/strategy2-hash-join.md} §7.
  */
 public final class HashBuildEstimate {
 
@@ -33,16 +23,7 @@ public final class HashBuildEstimate {
         return indexBytes(rows) + pageBytes(rows, rowBytes);
     }
 
-    /**
-     * Во время последнего роста таблица держит и старый, и новый массив: индекс растёт до освобождения старого,
-     * и страница тоже, когда она переросла 1 MiB.
-     * <p>
-     * Не покрыто: плотный режим {@code LongToUnsafeRowMap.optimize()} (строки 864-890) выделяет
-     * {@code (maxKey - minKey + 1) * 8} байт, пока индекс жив, то есть до {@code size + index}. Он включается,
-     * только когда {@code maxKey - minKey < index length in longs} (или {@code < 1024}); при hash-партиционировании
-     * ключи одного reducer покрывают почти всю область ключей, а в индексе около {@code 4 * rows} слотов, поэтому
-     * для этого нужно меньше примерно 4-8 shuffle-партиций (в проекте 50 в тестах и 200 в бенчмарке).
-     */
+    /** Во время последнего роста таблица держит и старый, и новый массив. Плотный режим {@code optimize()} не учтён. */
     public static long peak(final long rows, final long rowBytes) {
         final long page = pageBytes(rows, rowBytes);
         final long pageGrowth = page > FIRST_PAGE_WORDS * 8 ? page / 2 : 0;

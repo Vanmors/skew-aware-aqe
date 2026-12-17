@@ -34,82 +34,13 @@ import java.util.Optional;
 import java.util.function.Predicate;
 
 /**
- * Стратегия 2: куски разрезанных партиций skew sort-merge join соединяются shuffled hash join, который строит
- * таблицу по маленькой целой стороне, все остальные задачи остаются в sort-merge join:
- * <pre>
- *   SortMergeJoin(skew) по всем задачам
- *     =&gt; Union(SortMergeJoin(skew) по остальным задачам, ShuffledHashJoin(skew) по кускам)
- * </pre>
- * Обе ветки читают одни и те же shuffle-стадии, каждая задача исходного join выполняется ровно один раз в одной
- * из них. Правило работает поверх любого skew SMJ: построенного {@code RuntimeSkewJoin} (режимы {@code cost}
- * и {@code spark}) или штатным {@code OptimizeSkewedJoin}.
+ * Стратегия 2: куски разрезанных партиций skew SMJ соединяются shuffled hash join, остальные задачи остаются в SMJ:
+ * {@code Union(SortMergeJoin(skew), ShuffledHashJoin(skew))} над теми же shuffle-стадиями.
  * <p>
- * Это правило оптимизации стадии запроса, то есть оно выполняется после {@code CoalesceShufflePartitions}. В
- * prep-правиле union ломает склейку: {@code CoalesceShufflePartitions} считает каждую ветку union группой,
- * проверяет, что индексы reducer идут подряд ({@code ShufflePartitionsUtil.scala:178}), и хранит новые
- * спецификации по ключу {@code stage.id} ({@code CoalesceShufflePartitions.scala:116}), общему для обеих веток.
- * Spark не проверяет результат этой фазы, поэтому правило само проверяет план стадии и оставляет исходный,
- * если проверка не прошла.
- * <p>
- * {@link HashJoinPolicy} решает, какие разрезанные партиции уходят в hash join, {@link HybridBranches} распределяет
- * задачи по веткам.
- * <p>
- * Место union ({@link SkewJoinConf#UNION_POSITION}):
- * <ul>
- *   <li>{@code lifted} (по умолчанию): цепочка {@code Project}, {@code Filter} и частичного {@code HashAggregate}
- *   над join повторяется в каждой ветке, и union заменяет её верх ({@link UnionLift}). Join переписывается, только
- *   если это место безопасно: корень стадии или под узлом без codegen. Иначе union сделал бы join корнем его блока
- *   codegen и каждая выходная строка копировалась бы, поэтому join остаётся в стратегии 1. Вместе с проверкой
- *   порядка корня (ниже) на практике это переписывает join под частичной агрегацией или под top-N;</li>
- *   <li>{@code join}: union прямо над join, как раньше (контроль в экспериментах).</li>
- * </ul>
- * <p>
- * Фаза стадии правила выбора стратегии (prep-фаза - в {@code RuntimeSkewJoin}); каждый отказ, кроме шага 1,
- * печатается (выключенное правило молча возвращает план, чтобы не печатать строку на каждую стадию):
- * <ol>
- *   <li>{@code hashJoin.enabled = false}: стратегия 1;</li>
- *   <li>не один целочисленный ключ, стадия пишет файлы, потребитель полагается на порядок join: стратегия 1;</li>
- *   <li>нет безопасного места для union (режим {@code lifted}): стратегия 1;</li>
- *   <li>по каждой разрезанной партиции ({@link HashJoinPolicy}): разрезана с обеих сторон, тип join не позволяет
- *   строить таблицу по целой стороне, {@code f x R > наименьший кусок}, оценка хеш-таблицы больше
- *   {@code hashBuildMaxSize}: стратегия 1 для партиции;</li>
- *   <li>иначе стратегия 2 для кусков партиции;</li>
- *   <li>стадия не проходит {@code ValidateRequirements} или теряет порядок корня: исходный план.</li>
- * </ol>
- * <p>
- * Ограничения:
- * <ul>
- *   <li>один целочисленный ключ join ({@code LongHashedRelation});</li>
- *   <li>только партиции, уже разрезанные prep-фазой (неразрезанная партиция склеена с соседями, и её нельзя
- *   отличить);</li>
- *   <li>union теряет порядок SMJ по ключу, а {@code ValidateRequirements} видит его только для потребителей,
- *   объявивших {@code requiredChildOrdering}, поэтому правило отказывается от стадии, которая может на него
- *   полагаться. Три проверки, каждая только запрещает переписывание:
- *   <ul>
- *     <li>корень стадии сохраняет свой {@code outputOrdering}. Это исключает join, чей порядок доходит до корня
- *     через сохраняющие порядок узлы, например {@code Project} или {@code Filter}: join как корень финальной стадии
- *     или перед shuffle по другому ключу (первый join запроса с двумя join по разным ключам) или repartition.
- *     Порядок может понадобиться только финальной стадии, но правилу оптимизации стадии не сообщают, финальная ли
- *     его стадия; ослабить эту проверку для случая двух join - отдельная задача;</li>
- *     <li>между join и физическим предком SMJ в стадии нет логического {@code Sort}
- *     ({@link #reliesOnJoinOrdering}). {@code RemoveRedundantSorts} убирает {@code SortExec}, чей ребёнок уже
- *     упорядочен ({@code sortWithinPartitions} или сортировка запланированной записи {@code V1Writes} над join);
- *     потребитель над ним, например {@code WriteFilesExec} или {@code MapPartitionsExec}, не сообщает порядок,
- *     поэтому проверка корня проходит, но он всё равно ждёт отсортированные строки. Top-N
- *     ({@code TakeOrderedAndProjectExec}) сам сортирует свой вход и переписывается;</li>
- *     <li>стадия не пишет файлы ({@link #writesFiles}) - вторая защита для запланированной записи v1: она ждёт
- *     вход, отсортированный по колонкам динамических партиций, и падает с {@code FileAlreadyExistsException}
- *     на неотсортированном входе. Это отклоняет и записи, которые были бы безопасны;</li>
- *   </ul>
- *   частичная агрегация между join и корнем теряет порядок, поэтому обычная стадия «join, затем агрегация»
- *   переписывается;</li>
- *   <li>белый список подъёма узкий: узел с codegen вне его над join ({@code GenerateExec},
- *   {@code SortExec}, {@code BroadcastHashJoinExec} на потоковой стороне) оставляет join в стратегии 1 в режиме
- *   {@code lifted};</li>
- *   <li>требуемое распределение корня финальной стадии не проверяется: {@code ValidateRequirements.validate}
- *   выполняется без него, как в {@code RuntimeSkewJoin}; union сообщает {@code UnknownPartitioning}, как и
- *   исходный skew SMJ.</li>
- * </ul>
+ * Правило оптимизации стадии (после {@code CoalesceShufflePartitions}): в prep-фазе union ломает склейку. Spark
+ * результат этой фазы не проверяет, поэтому правило само проверяет план и при отказе оставляет исходный.
+ * Шаги решения, проверки порядка и ограничения - {@code docs/strategy2-hash-join.md} §6, §10,
+ * {@code docs/strategy-selection.md} §3-4.
  */
 public final class HybridSkewJoin extends PhysicalRule {
 
@@ -150,9 +81,7 @@ public final class HybridSkewJoin extends PhysicalRule {
             settings.log("the new plan breaks distribution requirements, keeping the original plan");
             return plan;
         }
-        // Порядок важен только в финальной стадии (exchange не требует и не сохраняет порядок своего ребёнка),
-        // но optimizeQueryStage передаёт isFinalStage только в свою обработку AQEShuffleReadRule
-        // (AdaptiveSparkPlanExec.scala:160-183), поэтому каждая стадия считается возможно финальной.
+        // Правило не знает, финальная ли стадия (AdaptiveSparkPlanExec.scala:160-183), поэтому порядок корня храним всегда
         if (!SortOrder$.MODULE$.orderingSatisfies(rewritten.outputOrdering(), plan.outputOrdering())) {
             settings.log("the stage output loses its ordering, keeping the original plan");
             return plan;
@@ -161,11 +90,8 @@ public final class HybridSkewJoin extends PhysicalRule {
     }
 
     /**
-     * Запланированная запись v1 ({@code V1WriteCommand} при {@code plannedWrite.enabled}) выполняется внутри
-     * адаптивного плана как {@code DataWritingCommandExec} над {@code WriteFilesExec}
-     * ({@code InsertAdaptiveSparkPlan.scala:56-58}, {@code commands.scala:110}, {@code WriteFiles.scala:61}).
-     * Записи v2 и незапланированные записи v1, наоборот, оборачивают адаптивный план
-     * ({@code InsertAdaptiveSparkPlan.scala:55-58}) и никогда не появляются в стадии.
+     * Запланированная запись v1 выполняется внутри адаптивного плана ({@code InsertAdaptiveSparkPlan.scala:55-58}),
+     * ждёт вход, отсортированный по колонкам партиций, и падает на выходе union.
      */
     static boolean writesFiles(final SparkPlan plan) {
         return plan.exists(node -> node instanceof WriteFilesExecBase || node instanceof DataWritingCommandExec);
@@ -177,22 +103,9 @@ public final class HybridSkewJoin extends PhysicalRule {
     }
 
     /**
-     * Может ли потребитель в стадии ждать порядок SMJ, хотя сам его не сообщает: какой-то физический предок SMJ
-     * ниже ближайшего {@code SortExec} связан ({@code logicalLink}) с логическим планом, в котором на пути вниз к
-     * логическому join этого SMJ есть {@code Sort}.
-     * <p>
-     * Планировщик связывает каждый спланированный узел с его логическим узлом ({@code SparkStrategies.scala:84}),
-     * дети, спланированные той же стратегией, наследуют связь ({@code SparkPlan.scala:112-136}), и копии её
-     * сохраняют ({@code TreeNode.scala:175}). {@code RemoveRedundantSorts} заменяет {@code SortExec} его ребёнком
-     * ({@code RemoveRedundantSorts.scala:40-45}), поэтому родитель удалённой сортировки сохраняет связь с логическим
-     * деревом, где над join стоит {@code Sort}, например {@code WriteFiles(Sort(Join))} или
-     * {@code DeserializeToObject(Sort(Join))}. Обе связи получены за один проход планирования, поэтому join ищется
-     * по ссылке. Оставшийся {@code SortExec} или top-N {@code TakeOrderedAndProjectExec} сам сортирует свой вход,
-     * узлы над ним от join не зависят. Top-N не объявляет {@code requiredChildOrdering} и читает
-     * {@code child.outputOrdering} во время выполнения ({@code limit.scala:310,322,348}): над union он берёт
-     * упорядоченные верхние строки каждой партиции, а не их префикс.
-     * Отказывает, когда связи нет или join под ней не найден. Удалённая сортировка прямо над SMJ в корне стадии
-     * не оставляет здесь родителя; этот случай покрывает проверка порядка корня.
+     * Может ли потребитель в стадии ждать порядок SMJ, хотя сам его не объявляет: у физического предка SMJ (ниже
+     * ближайшего {@code SortExec} или top-N) в логическом плане над join есть {@code Sort}, который
+     * {@code RemoveRedundantSorts} убрал из физического. Без {@code logicalLink} - отказ.
      */
     static boolean reliesOnJoinOrdering(final SparkPlan stage, final SortMergeJoinExec smj) {
         final Deque<SparkPlan> ancestors = new ArrayDeque<>();
@@ -239,10 +152,7 @@ public final class HybridSkewJoin extends PhysicalRule {
         return branches == null ? null : UnionLift.build(new UnionLift.Lift(List.of(), node, null), branches);
     }
 
-    /**
-     * Режим {@code lifted}: по очереди каждый skew SMJ исходной стадии, union над его цепочкой {@link UnionLift}.
-     * {@link UnionLift#replace} сохраняет ссылки на другие join, проверки join смотрят на исходную стадию.
-     */
+    /** Режим {@code lifted}: union над цепочкой {@link UnionLift} каждого skew SMJ стадии. */
     private static SparkPlan liftedRewrite(final SparkPlan stage, final SkewJoinConf settings) {
         SparkPlan current = stage;
         for (final SkewJoin join : skewJoins(stage)) {

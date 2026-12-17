@@ -23,13 +23,9 @@ import java.util.Deque;
 import java.util.List;
 
 /**
- * Задачи, которые получит стадия skew join после {@code CoalesceShufflePartitions}, предсказанные в prep-фазе
- * вызовом того же {@code ShufflePartitionsUtil.coalescePartitions} с теми же параметрами
- * ({@code CoalesceShufflePartitions.scala:59-112}). Предсказывается только стадия с одной группой склейки
- * ({@link #singleGroup}); при нескольких группах Spark делит {@code minNumPartitions} между ними.
- * <p>
- * Допущение: стадия join склеивается; при {@code applyFinalStageShuffleOptimizations = false} финальная стадия
- * не склеивается, а prep-правило не может отличить финальную стадию.
+ * Задачи стадии skew join после {@code CoalesceShufflePartitions}, предсказанные тем же вызовом
+ * {@code ShufflePartitionsUtil.coalescePartitions} ({@code CoalesceShufflePartitions.scala:59-112}).
+ * Только для стадии с одной группой склейки ({@link #singleGroup}).
  */
 final class CoalescePrediction {
 

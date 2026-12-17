@@ -13,29 +13,10 @@ import org.apache.spark.sql.execution.exchange.ValidateRequirements;
 import org.apache.spark.sql.execution.joins.SortMergeJoinExec;
 
 /**
- * Prep-правило AQE: режет перекошенные партиции sort-merge join, когда обе стороны материализованы.
- * <p>
- * Шаги:
- * <ol>
- *   <li>найти join с готовой статистикой - {@link SkewJoinCandidate};</li>
- *   <li>решить для каждой партиции, резать ли и на какие куски - {@link SplitPolicy}
- *   ({@link CostSplitPolicy} - стратегия 1, {@link WaveSplitPolicy} - стратегия 1 с моделью волн,
- *   {@link SparkSplitPolicy} - повтор штатного правила);</li>
- *   <li>собрать спецификации партиций обеих сторон - {@link SkewedPartitionSpecs};</li>
- *   <li>пересобрать join с {@code isSkewJoin = true} - здесь;</li>
- *   <li>проверить требования к распределению и при нарушении вернуть исходный план - здесь.</li>
- * </ol>
- * Настройки - {@link SkewJoinConf}. Join, уже помеченный {@code isSkewJoin} (например, штатным
- * {@code OptimizeSkewedJoin}), не трогается.
- * <p>
- * Prep-фаза правила выбора стратегии (фаза стадии - в {@code HybridSkewJoin}), каждое решение печатается:
- * <ol>
- *   <li>тип join не позволяет резать ни одну сторону - ничего;</li>
- *   <li>S &lt; {@code minPartitionSize} или S ≤ медиана × factor - ничего (не выброс, не печатается);</li>
- *   <li>k* = 1 по модели времени ({@code bound} или {@code waves}) - ничего, «не узкое место»;</li>
- *   <li>k* ≥ 2 - стратегия 1, k* кусков;</li>
- *   <li>новый план не проходит {@code ValidateRequirements} - исходный план.</li>
- * </ol>
+ * Prep-правило AQE, стратегия 1: режет перекошенные партиции sort-merge join, когда обе стороны материализованы.
+ * Кандидат - {@link SkewJoinCandidate}, решение - {@link SplitPolicy}, спецификации - {@link SkewedPartitionSpecs};
+ * при нарушении требований к распределению остаётся исходный план. Join с {@code isSkewJoin} не трогается.
+ * Шаги решения - {@code docs/strategy-selection.md} §4.
  */
 public class RuntimeSkewJoin extends PhysicalRule {
 

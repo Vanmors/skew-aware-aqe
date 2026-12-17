@@ -4,8 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Educational project: custom Catalyst extensions (analyzer/optimizer rules, planner strategies, physical rules)
 for Spark 4.1.3 / Scala 2.13, written in Java 17, plus a thin Java API that hides the Scala plumbing.
-`README.md` is the main reference: extension points table, examples table, how-to snippets and pitfalls.
-Keep it in sync when adding or changing an extension.
+`README.md` is a minimal overview (usage, settings, commands, links to `docs/`); keep its settings table in sync.
 
 ## Commands
 
@@ -102,14 +101,14 @@ Spark/Scala versions in `pom.xml` must match the docker image in `docker-compose
 - Git: only the user commits. Changes are left in the working tree (staged only inside `research-dev` / `task-workflow`).
 - Workflow: tasks are done with the local project skill `/research-dev` (`.claude/skills/research-dev/SKILL.md`):
   the main session orchestrates role agents (Researcher, Developer, Reviewer, Tester, Experimenter, Writer) that
-  communicate through `.claude/tasks/<task>/`. Current state and the task queue: `HANDOFF-2026-12.md` §7.
+  communicate through `.claude/tasks/<task>/`. Current state and the task queue: `private/HANDOFF-2026-12.md`.
 - Explaining to the user (in Russian): simply, always with ASCII illustrations, re-explaining basic Spark terms
   (stage, task, partition, shuffle, AQE phases); `File.scala:line` references at the end of a paragraph.
 
 ## Context
 
 Full project context (thesis goal, analysis before implementation, measurements, plan, thesis outline):
-`/Users/imorikov/Education/masters/DataSkewAnalysis/HANDOFF-2026-11.md` (copy: `docs/HANDOFF-2026-11.md`).
-Read it first in a new session, then `HANDOFF-2026-12.md` in the repository root (latest state, strategy 2 design).
-`docs/` holds the analysis documents. HANDOFF files, personal plans (`docs/PLAN.md`, `docs/work-plan.md`,
-`docs/meeting-prep.md`) and `docs/session-artifacts/` (outdated code snapshots) are local only, see `.gitignore`.
+`/Users/imorikov/Education/masters/DataSkewAnalysis/HANDOFF-2026-11.md` (copy: `private/HANDOFF-2026-11.md`).
+Read it first in a new session, then `private/HANDOFF-2026-12.md` (latest state).
+`docs/` holds only the public analysis documents. Everything local goes to `private/` (ignored by git): HANDOFF files,
+personal plans (`PLAN.md`, `work-plan.md`), `session-artifacts/` (outdated code snapshots), drafts.

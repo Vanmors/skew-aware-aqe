@@ -9,20 +9,8 @@ import java.util.Arrays;
 import java.util.Locale;
 
 /**
- * Режим {@code cost}: <b>стратегия 1</b>. Число кусков выбирает {@link CostModel} по размеру партиции,
- * объёму стадии, числу ядер и цене копий противоположной стороны.
- * <p>
- * Для партиции i:
- * <ol>
- *   <li>режется большая из сторон, которые разрешено резать для этого типа join; вторая повторяется
- *   для каждого куска;</li>
- *   <li>кандидаты - только явные выбросы: размер больше медианы × {@code skewedPartitionFactor} и не меньше
- *   {@link SkewJoinConf#MIN_PARTITION_SIZE};</li>
- *   <li>{@code k = CostModel.bestSplits(...)}; k = 1 - партиция не больше доли ядра, не режем;</li>
- *   <li>размер куска {@code ⌈S / k⌉}.</li>
- * </ol>
- * Модель времени здесь - нижняя граница {@link CostModel} (режим {@code costModel = bound}); режим {@code waves}
- * учитывает задачи после склейки - {@link WaveSplitPolicy}.
+ * Стратегия 1 ({@code mode = cost}, {@code costModel = bound}): режется большая из разрешённых сторон, если она явный
+ * выброс; число кусков - {@link CostModel}. Подробно - {@code docs/strategy1-cost-model.md}.
  */
 final class CostSplitPolicy implements SplitPolicy {
 

@@ -98,7 +98,8 @@ import static org.apache.spark.sql.functions.sum;
  *   <li>прогоны: {@code bench.mapPartitions} (16), {@code bench.warmup} (1), {@code bench.runs} (5),
  *   {@code bench.seed} (42 - порядок вариантов);</li>
  *   <li>кластер: {@code spark.master}, {@code bench.executors} (2), {@code bench.executorCores} (3),
- *   {@code bench.executorMemory} (2g), {@code bench.coresMax} (6), {@code bench.printStatistics} (false - печать PrintStatisticsAQE).</li>
+ *   {@code bench.executorMemory} (2g), {@code bench.coresMax} (6), {@code bench.driverHost} (host.docker.internal),
+ *   {@code bench.printStatistics} (false - печать PrintStatisticsAQE).</li>
  * </ul>
  */
 public final class SkewJoinBenchmark {
@@ -442,7 +443,8 @@ public final class SkewJoinBenchmark {
 
         if (master.startsWith("spark://")) {
             builder
-                    .config("spark.driver.host", "host.docker.internal")
+                    // в облаке - внутренний IP ВМ драйвера (cloud/bench.sh)
+                    .config("spark.driver.host", System.getProperty("bench.driverHost", "host.docker.internal"))
                     .config("spark.driver.bindAddress", "0.0.0.0")
                     .config("spark.driver.port", "7078")
                     .config("spark.driver.blockManager.port", "7079")

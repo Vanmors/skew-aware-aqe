@@ -14,13 +14,8 @@ import java.util.Set;
 import java.util.function.Predicate;
 
 /**
- * Задачи skew sort-merge join, распределённые по веткам {@link HybridSkewJoin}.
- * <p>
- * Задача {@code p} join читает {@code left[p]} и {@code right[p]}. Она - кусок разрезанной партиции {@code j},
- * когда одна сторона читает {@code PartialReducerPartitionSpec(j, ...)}, а другая - всю партицию
- * {@code CoalescedPartitionSpec(j, j + 1)}. Куски принятой партиции уходят в hash join, который строит таблицу
- * по целой стороне; всё остальное, включая партиции, разрезанные с обеих сторон, остаётся в sort-merge join.
- * Порядок задач внутри каждой ветки сохраняется.
+ * Задачи skew SMJ, распределённые по веткам {@link HybridSkewJoin}. Кусок - задача, где одна сторона читает
+ * {@code PartialReducerPartitionSpec}, а другая - целую партицию. Порядок задач в ветке сохраняется.
  *
  * @param sortMerge  задачи sort-merge join
  * @param buildRight куски партиций, разрезанных слева, таблица строится по правой стороне

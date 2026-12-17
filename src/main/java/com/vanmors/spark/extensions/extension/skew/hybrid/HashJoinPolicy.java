@@ -22,17 +22,8 @@ import java.util.Locale;
 import java.util.Optional;
 
 /**
- * Стратегия 2, аналог {@code CostSplitPolicy}: для одного skew SMJ и статистики его стадий решает по каждой
- * разрезанной партиции, соединяются ли её куски shuffled hash join, который строит таблицу по целой стороне, или
- * остаются в sort-merge join. Партиция уходит в hash join, когда:
- * <ul>
- *   <li>разрезана только одна сторона (у декартова произведения кусков нет маленькой стороны для таблицы);</li>
- *   <li>тип join позволяет резать потоковую сторону и строить таблицу по целой стороне ({@link #canHashPieces});</li>
- *   <li>{@code shuffledHashJoinFactor * R <= наименьший кусок}, как {@code muchSmaller} в планировании Spark;</li>
- *   <li>оценка пика хеш-таблицы ({@link HashBuildEstimate}) укладывается в {@code hashBuildMaxSize}:
- *   таблица не умеет сбрасываться на диск (spill).</li>
- * </ul>
- * Каждое решение печатается в журнал с причиной.
+ * Стратегия 2, аналог {@code CostSplitPolicy}: решает по каждой разрезанной партиции, уходят ли её куски в hash join
+ * с таблицей по целой стороне. Условия - {@code docs/strategy2-hash-join.md} §6.1.
  */
 final class HashJoinPolicy {
 
@@ -168,11 +159,7 @@ final class HashJoinPolicy {
         }
     }
 
-    /**
-     * Потоковую сторону можно резать для этого типа join ({@link SkewJoinCandidate#canSplitLeft},
-     * {@link SkewJoinCandidate#canSplitRight}), а по другой стороне можно строить таблицу. Целая внешняя сторона,
-     * построенная против каждого куска другой стороны, выдала бы свои строки без пары по разу на каждый кусок.
-     */
+    /** Потоковую сторону можно резать, а по другой строить таблицу. */
     static boolean canHashPieces(final JoinType t, final boolean buildRight) {
         return buildRight
                 ? SkewJoinCandidate.canSplitLeft(t) && canBuildRight(t)

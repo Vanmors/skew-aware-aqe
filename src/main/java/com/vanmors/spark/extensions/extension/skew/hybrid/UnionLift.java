@@ -19,20 +19,10 @@ import java.util.List;
 import java.util.Optional;
 
 /**
- * Куда стратегия 2 ставит свой {@code Union} в стадии: над цепочкой узлов над join, которые можно повторить в
- * каждой ветке, чтобы union не разрывал конвейер whole-stage codegen этого join.
- * <p>
- * Под слитым (fused) потребителем join становится корнем своего блока codegen, и каждая выходная строка копируется
- * в буфер строк блока ({@code needCopyResult}, {@code WholeStageCodegenExec.scala:802-811}). Union ничего не стоит
- * там, где строки и так покидают конвейер: в корне стадии (exchange читает итератор корня) или под узлом без
- * codegen, например {@code TakeOrderedAndProjectExec}.
- * <p>
- * Узел повторяется в ветках, когда {@code X(Union(a, b)) = Union(X(a), X(b))}: он обрабатывает каждую партицию
- * отдельно, не смотрит на индекс партиции и не требует от входа распределения или порядка. Белый список:
- * {@code ProjectExec}, {@code FilterExec}, частичный {@code HashAggregateExec} (финальная агрегация сливает любое
- * число частичных буферов группы). Все выражения должны быть детерминированными (ветка нумерует свои партиции с 0,
- * поэтому {@code monotonically_increasing_id} повторялся бы) и без подзапросов. То же самое делают
- * {@code PushProjectionThroughUnion} и {@code PushDownPredicates} на логическом плане.
+ * Куда стратегия 2 ставит {@code Union}: над цепочкой узлов над join, повторённой в каждой ветке, чтобы union не
+ * разрывал whole-stage codegen join. Безопасное место - корень стадии или под узлом без codegen. Белый список:
+ * {@code Project}, {@code Filter}, частичный {@code HashAggregate} с детерминированными выражениями без
+ * подзапросов. Подробно - {@code docs/strategy-selection.md} §2-3.
  */
 public final class UnionLift {
 
@@ -96,10 +86,7 @@ public final class UnionLift {
         return branches.size() == 1 ? branches.get(0) : new UnionExec(ScalaInterop.toScala(branches));
     }
 
-    /**
-     * Заменяет {@code target} (ищется по ссылке) и пересобирает только его предков. {@code transformUp} копировал бы
-     * узлы по пути и терял бы ссылки на другие join стадии.
-     */
+    /** Заменяет {@code target} по ссылке; {@code transformUp} скопировал бы узлы и потерял ссылки на другие join. */
     static SparkPlan replace(final SparkPlan root, final SparkPlan target, final SparkPlan replacement) {
         if (root == target) {
             return replacement;

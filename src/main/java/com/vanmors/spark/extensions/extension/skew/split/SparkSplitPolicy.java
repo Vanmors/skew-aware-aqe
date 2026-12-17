@@ -8,14 +8,8 @@ import java.util.Arrays;
 import java.util.Locale;
 
 /**
- * Режим {@code spark}: формулы {@code OptimizeSkewedJoin}, отдельно для каждой стороны.
- * <ul>
- *   <li>порог перекоса: {@code max(skewedPartitionThresholdInBytes, медиана × skewedPartitionFactor)};</li>
- *   <li>размер куска: {@code max(advisoryPartitionSizeInBytes, среднее неперекошенных партиций)};</li>
- *   <li>перекошенные партиции режутся с обеих сторон, если тип join это позволяет.</li>
- * </ul>
- * Нужен для проверки механики: при тех же настройках план и результат должны совпасть со штатным
- * skew join (вариант D бенчмарка против варианта B).
+ * Режим {@code spark}: формулы {@code OptimizeSkewedJoin}. Нужен для проверки механики: план должен совпасть со
+ * штатным skew join (вариант D бенчмарка против B).
  */
 final class SparkSplitPolicy implements SplitPolicy {
 

@@ -7,14 +7,13 @@ profiling/out/
 .DS_Store
 .claude/
 
-# local notes and session context (kept on disk, referenced from CLAUDE.md)
-HANDOFF-*.md
-docs/HANDOFF-*.md
-docs/meeting-prep.md
-docs/PLAN.md
-docs/work-plan.md
-docs/session-artifacts/
-docs/aqe-extension-plan.pdf
+# local notes, plans, session context and drafts (referenced from CLAUDE.md)
+private/
 
 # benchmark output (SkewJoinBenchmark)
 bench-results/
+
+# cloud runs: local settings, VM list, downloaded results
+cloud/cluster.env
+cloud/hosts.txt
+cloud/cloud-results/

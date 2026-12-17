@@ -21,12 +21,8 @@ import java.util.Map;
 import java.util.function.IntFunction;
 
 /**
- * Спецификации партиций для чтения обеих сторон join ({@code AQEShuffleReadExec}).
- * <p>
- * Задача i стадии join читает {@code left.get(i)} и {@code right.get(i)}. Неразрезанная партиция -
- * {@code CoalescedPartitionSpec(p, p + 1)}; разрезанная - несколько {@code PartialReducerPartitionSpec}
- * (диапазоны map-выходов). Куски сторон соединяются декартовым произведением, как в
- * {@code OptimizeSkewedJoin}: если режется одна сторона на k кусков, вторая повторяется k раз.
+ * Спецификации чтения обеих сторон join: задача i читает {@code left.get(i)} и {@code right.get(i)}. Куски сторон
+ * соединяются декартовым произведением, как в {@code OptimizeSkewedJoin}.
  *
  * @param splitPartitions сколько партиций разрезано (0 - план менять не нужно)
  */

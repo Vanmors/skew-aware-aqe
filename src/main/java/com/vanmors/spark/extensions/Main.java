@@ -67,7 +67,7 @@ public class Main {
                 .config("spark.sql.extensions", SkewExtensions.class.getName())
                 .config("spark.sql.shuffle.partitions", "200")
 
-                // ↓ только для отладки на маленьких данных
+                // только для отладки на маленьких данных
                 .config("spark.sql.autoBroadcastJoinThreshold", "-1")                          // запретить broadcast, чтобы был SortMergeJoin
                 .config("spark.sql.adaptive.skewJoin.skewedPartitionThresholdInBytes", "1MB")  // вместо 256 МБ
                 .config("spark.sql.adaptive.advisoryPartitionSizeInBytes", "1MB");             // вместо 64 МБ - чтобы было на что резать
